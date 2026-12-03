@@ -17,21 +17,21 @@
 </div>
 
 
-## 🖥️ Demonstration Videos
+## Demonstration Videos
 - [TissueLab Demonstrations](https://www.youtube.com/watch?v=rssWT4Mehqw) — experimental results and visualizations
 - [`tutorials/tool_level_coevolving_demo.mp4`](tutorials/tool_level_coevolving_demo.mp4) — tool-level co-evolution on the local build
 - [`tutorials/tissuelab_research_demo.mp4`](tutorials/tissuelab_research_demo.mp4) — driving TL Coscientist in the app
 
-## 📄 Research Paper
+## Research Paper
 **Paper**: [A co-evolving agentic AI system for medical imaging analysis](https://arxiv.org/abs/2509.20279) (arXiv:2509.20279)
 
 **Experimental Results and Video Illustrations**: https://github.com/zhihuanglab/TissueLab-Experiment
 
-## 📦 About This Edition
+## About This Edition
 
 This is the **self-contained** edition of [TissueLab](https://www.tissuelab.org): the whole application runs on one machine with **one Python service** and **one local user**. It contains everything needed to open whole-slide images and radiology volumes, run segmentation / classification task nodes, train classifiers with pixel-level active learning, plan and execute workflows with the LLM agent, and manage files.
 
-## 🌟 Abstract
+## Abstract
 
 Agentic AI is rapidly advancing in healthcare and biomedical research. End-to-end vision-language models (VLM) like GPT-5, trained on image-text alignment, are limited in multi-step quantitative reasoning, and current agentic systems built on fixed toolboxes or VLM dialogues lack mechanisms to refine their analytical reasoning under expert feedback. 
 
@@ -42,15 +42,15 @@ In colon cancer, TissueLab reached **94.9% accuracy** in neoplastic cell quantif
 Released as a publicly available ecosystem, TissueLab can accelerate computational research and translational adoption in medical imaging and provide a foundation for transparent and reproducible medical AI.
 
 ### Key Features
-- **🤖 Direct Question-Answering**: Ask natural language questions about medical images
-- **⚡ Automatic Workflow Generation**: AI-powered planning and execution of analysis workflows
-- **👁️ Real-time Interactive Analysis**: Visualize intermediate results and refine analyses
-- **🔬 Cross-domain Integration**: Pathology, radiology, and spatial omics tools
-- **🧠 Continuous Learning**: Evolves with clinician feedback through active learning
-- **🔒 Fully Local**: One service, one local user — no cloud account, no database, no telemetry
-- **🌐 Open Source**: Sustainable ecosystem for computational research and clinical adoption
+- **Direct Question-Answering**: Ask natural language questions about medical images
+- **Automatic Workflow Generation**: AI-powered planning and execution of analysis workflows
+- **Real-time Interactive Analysis**: Visualize intermediate results and refine analyses
+- **Cross-domain Integration**: Pathology, radiology, and spatial omics tools
+- **Continuous Learning**: Evolves with clinician feedback through active learning
+- **Fully Local**: One service, one local user — no cloud account, no database, no telemetry
+- **Open Source**: Sustainable ecosystem for computational research and clinical adoption
 
-## 🚀 Quick Start
+## Quick Start
 
 ### Prerequisites
 
@@ -197,7 +197,7 @@ Research instructions are loaded from `program.md`. If multiple cohort CSVs exis
   again.
 - **Research still cannot start**: restart TissueLab after Docker is ready.
 
-## 🏗️ Architecture Overview
+## Architecture Overview
 
 TissueLab follows a three-tier architecture, collapsed into a single local process tree in this
 edition:
@@ -223,19 +223,19 @@ edition:
               Zarr sidecars + JSON stores on local disk
 ```
 
-### 🖥️ Desktop Layer (Electron)
+### Desktop Layer (Electron)
 - **Cross-platform desktop application**: Windows, macOS, Linux
 - **Secure file system access**: native handling of medical images
 - **Hospital firewall compatibility**: nothing leaves the machine by default
 - **Task node management**: downloads, installs and spawns model environments
 
-### 🎨 Frontend Layer (Next.js + React)
+### Frontend Layer (Next.js + React)
 - **Modern React-based UI**
 - **Real-time image visualization**
 - **Interactive annotation tools**
 - **Responsive design for medical workflows**
 
-### 🧠 Backend Layer (Python + FastAPI)
+### Backend Layer (Python + FastAPI)
 - **Medical image processing** and tile rendering
 - **Workflow runtime** driving task nodes in separate conda environments
 - **RESTful API + WebSocket services** for live updates
@@ -246,7 +246,7 @@ The service folds in the parts of the hosted control plane a local installation 
 LLM agent, the file manager and a local profile. Workflow history, feedback preferences and
 the agent's learned corrections are JSON documents under `app/service/storage/users/local/`.
 
-## 📁 Project Structure
+## Project Structure
 
 ```
 TissueLab/
@@ -277,7 +277,7 @@ TissueLab/
 └── tutorials/               # local demo videos
 ```
 
-## 🔌 API Endpoints
+## API Endpoints
 - `/api/tasks` — Workflow orchestration, node registration, classifier I/O
 - `/api/seg` — Segmentation requests and result retrieval
 - `/api/load` — Image / tile loading
@@ -293,7 +293,7 @@ TissueLab/
 - `/api/users` — Local profile
 - `/ws` — WebSocket connections (segmentation, thumbnail, presence, atlas, keywords)
 
-## 🧩 Task Nodes
+## Task Nodes
 
 Model inference runs in separate conda environments ("task nodes") spawned by the service.
 Install them from the **Models** page in the app (pre-built bundles for Windows and macOS, or
@@ -310,9 +310,13 @@ TissueLab service, create a conda environment from the node's `requirements.txt`
 Weights, inputs and outputs are described in each node's README in the Model Zoo. The
 activation is remembered for later launches.
 
-## 🧬 Reproducing the Co-evolution Experiments
+## Reproducing the Co-evolution Experiments
 
-TissueLab supports three levels of co-evolution: model-level, strategy-level, and slide-level (Methods, *Multi-level co-evolution mechanism*). Model-level co-evolution can be performed directly through the UI, while the strategy-level and slide-level co-evolution experiments involving entire cohorts are provided as command-line modules.
+TissueLab adapts at three levels (paper: *Model-level*, *Strategy-level* and *Slide-level
+co-evolution*; Methods, *Multi-level co-evolution mechanism*). Everything that improves a single
+analysis — fine-tuning the recognition models and improving the agent's ability on your own slides —
+is done in the app. The two cohort-scale co-evolution experiments of the paper, which iterate over a
+whole training set against ground truth, ship as command-line modules so they can be re-run exactly.
 
 ### In the app
 
@@ -378,7 +382,7 @@ reflects on the misclassified slides with their thumbnails, proposes one rule, a
 fixes at least one slide and breaks none. `learn` writes the accepted rules, their rationale, evidence
 and code to `<training-dir>/<name>/knowledge_base/knowledge.md`.
 
-## 🔧 Integrate Your Own Model
+## Integrate Your Own Model
 
 TissueLab supports seamless integration of custom AI models into our co-evolving agentic AI
 system. You can train your own models, collect data, and contribute to the ecosystem.
@@ -477,7 +481,7 @@ pip install fastapi uvicorn tissuelab-sdk
 - **Export classifier** in standard formats
 - **Contribute to the ecosystem** if you want to share this classifier, everyone can build upon yours, further optimize
 
-## 📦 Building Installers
+## Building Installers
 
 The desktop app bundles a frozen copy of the Python service. Freeze it first, from a **clean**
 environment — the service performs no model inference, so the deep-learning stack (torch,
@@ -508,26 +512,26 @@ An installed app takes the LLM settings from **Preferences → AI Models**, or r
 (`%APPDATA%\TissueLab\.env.local` on Windows,
 `~/Library/Application Support/TissueLab/.env.local` on macOS); see `app/service/.env.example`.
 
-## 📢 News
+## News
 
 - **Sep 24, 2025**. Our paper *"A co-evolving agentic AI system for medical imaging analysis"* has been published on [arXiv:2509.20279](https://arxiv.org/abs/2509.20279).
 - **Sep 29, 2025**. Initial release of the **TissueLab** open-source ecosystem.
 
-## 🤝 Contributing
+## Contributing
 
 We welcome contributions from the community. Please open a GitHub Issue to report bugs or discuss a change before sending a pull request.
 
-## 📜 License
+## License
 
 This project is licensed under the Penn Academic Software License — see the [LICENSE](LICENSE)
 file for terms. Commercial use requires a separate license from the University of Pennsylvania.
 
-## 📞 Contact & Support
+## Contact & Support
 
 - **Paper**: [arXiv:2509.20279](https://arxiv.org/abs/2509.20279)
 - **Issues**: [GitHub Issues](https://github.com/zhihuanglab/TissueLab/issues)
 
-## 🙏 Acknowledgments
+## Acknowledgments
 
 We gratefully acknowledge support from our institutions and all contributors. This work represents a collaborative effort to advance medical imaging AI through open-source innovation.
 
@@ -541,7 +545,7 @@ We gratefully acknowledge support from our institutions and all contributors. Th
 ### Related Work
 This project builds upon and integrates with various open-source medical imaging tools and frameworks. We thank the developers and researchers who have contributed to the broader ecosystem of medical AI tools.
 
-## 📚 Citation
+## Citation
 
 If you use TissueLab in your research, please cite our paper:
 
