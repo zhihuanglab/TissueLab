@@ -36,7 +36,7 @@ _configure_libvips()
 from fastapi import FastAPI
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
-from fastapi.middleware.cors import CORSMiddleware
+from app.middlewares.origin_guard import LocalOriginCORSMiddleware, OriginGuardMiddleware
 from contextlib import asynccontextmanager
 import argparse
 from app.api.tasks import tasks_router
@@ -257,10 +257,10 @@ app = FastAPI(
 )
 
 
-# CORS
+# CORS: only the origins OriginGuardMiddleware admits (the renderer, see
+# app/middlewares/origin_guard.py) get CORS headers.
 app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
+    LocalOriginCORSMiddleware,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -273,6 +273,8 @@ app.add_middleware(
 # middlewares
 app.middleware("http")(logging_middleware)
 app.middleware("http")(auth_middleware)
+# Added last, so it runs first: refuses other sites' pages before anything else.
+app.add_middleware(OriginGuardMiddleware)
 app.add_exception_handler(StarletteHTTPException, error_handler)
 
 
@@ -378,6 +380,9 @@ if __name__ == "__main__":
     port, mode = _resolve_port(args)
     host = args.host or _settings.HOST
     loopback = host in ("127.0.0.1", "localhost", "::1")
+    # The Host check against DNS rebinding only holds while nothing else can
+    # reach the port (see app/middlewares/origin_guard.py).
+    os.environ["TL_LOOPBACK_ONLY"] = "1" if loopback else "0"
 
     print("================= Startup Diagnostics =================")
     print(f" cwd: {os.getcwd()}")

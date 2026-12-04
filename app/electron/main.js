@@ -1213,6 +1213,9 @@ async function spawnBackendService() {
         PYTHONUNBUFFERED: '1',
         PYTHONDONTWRITEBYTECODE: '1',
         PYTHONNOUSERSITE: '1',
+        // The service answers browser pages only from the renderer's origin:
+        // narrow its default 3000-3099 to the port Next.js got.
+        TL_RENDERER_PORTS: process.env.TL_RENDERER_PORTS || String(getNextjsPort()),
         // TL_SERVICE_ROOT is NOT set here: the packaged service is launched with
         // `--env desktop --service-root <userData>` below. .env.desktop supplies
         // the static desktop config; the per-user storage root has to come from

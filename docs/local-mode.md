@@ -61,6 +61,17 @@ reach the port can read and modify every slide under the storage root — only
 open it on a network you trust, or put a reverse proxy with its own
 authentication in front of it.
 
+Binding to loopback does not keep out web pages: any site open in the user's
+browser can send requests to `127.0.0.1`. So the service refuses browser
+requests whose `Origin` is not the TissueLab renderer (a loopback host on a
+`TL_RENDERER_PORTS` port, default `3000-3099`; the desktop app narrows it to the
+port it started Next.js on) or the service's own pages, WebSocket handshakes
+included, and, while bound to loopback, any `Host` other than `localhost`,
+`127.0.0.1` or `[::1]` (DNS rebinding). Requests without an `Origin` — Electron's
+main process, task nodes, scripts — are unaffected. To serve the renderer from
+somewhere else, list its origin in `TL_ALLOWED_ORIGINS`
+(`http://lab-host:3000,…`). See `app/service/app/middlewares/origin_guard.py`.
+
 ## Storage layout
 
 ```
