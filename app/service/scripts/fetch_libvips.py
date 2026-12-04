@@ -83,7 +83,7 @@ def main(argv=None) -> int:
     parser.add_argument("--force", action="store_true", help="re-download even if present")
     args = parser.parse_args(argv)
     if sys.platform != "win32":
-        print("note: this build is for Windows; macOS/Linux use pyvips[binary] or the system libvips")
+        print("note: this build is for Windows; macOS uses `brew install vips` (or TL_VIPS_DIR), Linux the system libvips")
     fetch(args.version, force=args.force)
     return 0
 

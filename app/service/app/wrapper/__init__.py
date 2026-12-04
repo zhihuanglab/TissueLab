@@ -10,6 +10,15 @@ try:
 except ImportError:
     pass
 
+# Bind pyvips to the full libvips before the readers import it. main.py does
+# this too, but a frozen reader child is a spawn worker: freeze_support() runs
+# its payload before main.py reaches that call, and pyvips' bare-name dlopen of
+# libvips.42.dylib then fails on macOS.
+import sys as _sys
+if "pyvips" not in _sys.modules:
+    from app.core.libvips import configure as _configure_libvips
+    _configure_libvips()
+
 from .pyvips_slide_wrapper import PyvipsSlideWrapper
 from .shared_slide_wrapper import SharedSlideWrapper
 
