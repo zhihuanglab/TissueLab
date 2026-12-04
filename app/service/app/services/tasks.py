@@ -2235,7 +2235,13 @@ def save_patch(handler, req: dict, background_tasks=None):
         handler.ensure_file(zarr_path, need_patches=True)
 
         if not hasattr(handler, 'patch_coordinates') or handler.patch_coordinates is None:
-            raise ValueError("Patch coordinates data could not be loaded from Zarr.")
+            # A slide state, not a fault: say what to do, without the
+            # "Error querying patches" prefix and traceback below.
+            return {
+                "success": False,
+                "error": "This slide has no patches yet. Run a patch workflow on it "
+                         "first (for example Patch Classification), then mark patches.",
+            }
 
         original_patch_coords_level0 = np.array(handler.patch_coordinates)
         total_patches = len(original_patch_coords_level0)

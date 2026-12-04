@@ -227,6 +227,9 @@ const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
         localStorage.setItem(`custom_title_${userInfo.user_id}`, customTitle)
         localStorage.setItem(`preferred_name_${userInfo.user_id}`, preferredName)
         localStorage.setItem(`organization_${userInfo.user_id}`, organization)
+        // URL the upload below returns. avatarPreview (state from this render)
+        // still holds the base64 crop preview, which must never be stored.
+        let uploadedAvatarUrl = ''
         // Avatar uploading to backend if a new file is selected
         if (avatarFile) {
           try {
@@ -243,6 +246,7 @@ const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
             const data = resp.data
             const newUrl = data?.avatar_url || ''
             if (newUrl) {
+              uploadedAvatarUrl = newUrl
               try {
                 // Get authenticated URL for Firebase Storage
                 const authenticatedUrl = await getAuthenticatedStorageUrl(newUrl)
@@ -297,6 +301,7 @@ const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
             const data = resp.data
             const newUrl = data?.avatar_url || ''
             if (newUrl) {
+              uploadedAvatarUrl = newUrl
               try {
                 // Get authenticated URL for Firebase Storage
                 const authenticatedUrl = await getAuthenticatedStorageUrl(newUrl)
@@ -337,7 +342,11 @@ const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
               preferred_name: preferredName || "",
               custom_title: customTitle || "",
               organization: organization || "",
-              avatar_url: avatarPreview || "",
+              // Uploaded URL, else the unchanged current one; leave it out when
+              // only a data: preview is left (upload failed) so nothing is wiped.
+              ...((uploadedAvatarUrl || (avatarPreview && !avatarPreview.startsWith('data:')))
+                ? { avatar_url: uploadedAvatarUrl || avatarPreview }
+                : {}),
             }),
           })
           

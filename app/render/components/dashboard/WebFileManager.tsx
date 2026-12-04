@@ -1428,7 +1428,21 @@ const WebFileManager = ({ initialPath: initialPathProp }: WebFileManagerProps = 
     }
   };
 
-  const handleWsiUpload = async (relativePath: string) => {
+  // One slide open at a time: a double click (or a click while the first
+  // open is still running) would otherwise create two viewer instances and
+  // push the route twice.
+  const openingSlideRef = useRef(false);
+  const handleWsiUpload = async (path: string) => {
+    if (openingSlideRef.current) return;
+    openingSlideRef.current = true;
+    try {
+      await openWsi(path);
+    } finally {
+      openingSlideRef.current = false;
+    }
+  };
+
+  const openWsi = async (relativePath: string) => {
     dispatch(setWsiOpening(true)); // full-screen loading cover until the viewer renders
     try {
       console.log('FileManager: Starting WSI upload for:', relativePath);

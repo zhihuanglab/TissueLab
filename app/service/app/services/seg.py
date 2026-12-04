@@ -384,7 +384,10 @@ def query_viewport(handler: "SegmentationHandler",
 
     # Use handler's already loaded data instead of reading from file
     if handler.centroids is None or len(handler.centroids) == 0:
-        raise ValueError("Centroids data not loaded in handler")
+        raise ValueError(
+            "This slide has no segmented cells yet. Run Cell Segmentation on it first, "
+            "then mark nuclei."
+        )
 
     centroids_arr = np.asarray(handler.centroids)
     total_centroids = len(centroids_arr)

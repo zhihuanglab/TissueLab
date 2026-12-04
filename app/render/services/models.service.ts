@@ -50,6 +50,7 @@ export class ModelsService {
       
       return await apiFetch(url, {
         method: 'GET',
+        authOptional: true,
       });
     } catch (error) {
       console.error('Failed to get public models:', error);

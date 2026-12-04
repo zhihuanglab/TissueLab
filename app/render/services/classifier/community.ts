@@ -57,6 +57,7 @@ export class ClassifiersService {
       
       return await apiFetch(url, {
         method: 'GET',
+        authOptional: true,
       });
     } catch (error) {
       console.error('Failed to get public classifiers:', error);

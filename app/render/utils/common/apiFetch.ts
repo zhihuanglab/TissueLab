@@ -116,6 +116,12 @@ export type FetchRequestInit = RequestInit & {
    * Path-only endpoints simply omit this field — do not invent a skip flag.
    */
   instanceId?: string | null;
+  /**
+   * A hosted endpoint that also answers anonymous callers (public listings).
+   * Signed out, the request goes without a token instead of opening the
+   * sign-in modal.
+   */
+  authOptional?: boolean;
 };
 
 /** True when ``instanceId`` is a non-empty viewer session id. */
@@ -155,7 +161,7 @@ function isExpiredTokenResponse(res: Response, body: ParsedBody | null): boolean
 }
 
 export const apiFetch = async (url: string, options: FetchRequestInit) => {
-  const { headers: initHeaders, instanceId, ...rest } = options;
+  const { headers: initHeaders, instanceId, authOptional, ...rest } = options;
 
   const headers = new Headers(initHeaders as HeadersInit | undefined);
   const deviceId = getOrCreateDeviceId();
@@ -181,7 +187,7 @@ export const apiFetch = async (url: string, options: FetchRequestInit) => {
     const isLocalEndpoint =
       url.startsWith(CTRL_SERVICE_API_ENDPOINT) || url.startsWith(AI_SERVICE_API_ENDPOINT);
     const isCommunityEndpoint = url.startsWith(COMMUNITY_API_ENDPOINT);
-    const requiresAuth = !isLocalEndpoint &&
+    const requiresAuth = !isLocalEndpoint && !authOptional &&
       (url.startsWith('https://') || isCommunityEndpoint);
     let authRetried = false;
 
