@@ -65,5 +65,9 @@ debug/
 # Local environment
 .env.local
 app/service/.env.local
+# Hosted-deployment env files; the open edition uses .env.local only
+app/render/.env.development*
+app/render/.env.production*
+app/render/.env.test*
 
 package-lock.json
