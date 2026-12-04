@@ -14,52 +14,100 @@
 [![Python](https://img.shields.io/badge/Python-3.11+-blue.svg)](https://python.org)
 [![Node](https://img.shields.io/badge/Node-24+-339933.svg)](https://nodejs.org)
 
+**[Paper](https://arxiv.org/abs/2509.20279)** · **[Demo video](https://www.youtube.com/watch?v=rssWT4Mehqw)** · **[Experiments](https://github.com/zhihuanglab/TissueLab-Experiment)** · **[Website](https://www.tissuelab.org)**
+
 </div>
 
+> Ask a research question about a slide or a scan. TissueLab plans the analysis, runs the models, shows every intermediate result, and learns from your corrections.
 
-## Demonstration Videos
-- [TissueLab Demonstrations](https://www.youtube.com/watch?v=rssWT4Mehqw) — experimental results and visualizations
-- [`tutorials/tool_level_coevolving_demo.mp4`](tutorials/tool_level_coevolving_demo.mp4) — tool-level co-evolution on the local build
-- [`tutorials/tissuelab_research_demo.mp4`](tutorials/tissuelab_research_demo.mp4) — driving TL Coscientist in the app
+**This edition** runs the analysis on your own machine with one local Python service; slides and results stay on local disk. Sign-in, your profile and the Community page use the hosted TissueLab cloud.
 
-## Research Paper
-**Paper**: [A co-evolving agentic AI system for medical imaging analysis](https://arxiv.org/abs/2509.20279) (arXiv:2509.20279)
+## How it works
 
-**Experimental Results and Video Illustrations**: https://github.com/zhihuanglab/TissueLab-Experiment
+```mermaid
+flowchart LR
+    Q["Ask a research<br/>question"] --> P["Agent plans<br/>the workflow"]
+    P --> T["Task nodes run<br/>segmentation, classification"]
+    T --> V["Intermediate results<br/>on the slide"]
+    V --> A["Quantitative<br/>answer"]
+    V --> X["Expert reviews<br/>and corrects"]
+    X -.->|"model-level"| T
+    X -.->|"strategy- and slide-level"| P
 
-## About This Edition
+    classDef ask fill:#e8edf3,stroke:#64748b,color:#18283a
+    classDef run fill:#d2eee9,stroke:#238477,color:#123b36
+    classDef learn fill:#e1ebff,stroke:#526fbc,color:#1e3660
+    class Q,A ask
+    class P,T,V run
+    class X learn
+```
 
-This is the **self-contained** edition of [TissueLab](https://www.tissuelab.org): the whole application runs on one machine with **one Python service** and **one local user**. It contains everything needed to open whole-slide images and radiology volumes, run segmentation / classification task nodes, train classifiers with pixel-level active learning, plan and execute workflows with the LLM agent, and manage files.
+*Corrections feed back at three levels. None of them retrains the underlying foundation models; see [Co-evolution](#8-reproducing-the-co-evolution-experiments).*
 
-## Abstract
+## Contents
 
-Agentic AI is rapidly advancing in healthcare and biomedical research. End-to-end vision-language models (VLM) like GPT-5, trained on image-text alignment, are limited in multi-step quantitative reasoning, and current agentic systems built on fixed toolboxes or VLM dialogues lack mechanisms to refine their analytical reasoning under expert feedback. 
+- [Overview](#1-overview)
+- [Quick start](#2-quick-start)
+- [Configuration](#3-configuration)
+- [Docker and the Research panel](#4-docker-and-the-research-panel)
+- [Architecture](#5-architecture)
+- [Task nodes](#6-task-nodes)
+- [Integrate your own model](#7-integrate-your-own-model)
+- [Reproducing the co-evolution experiments](#8-reproducing-the-co-evolution-experiments)
+- [Building installers](#9-building-installers)
+- [News](#news) · [Contributing](#contributing) · [License](#license) · [Citation](#citation)
 
-Here we present "TissueLab", a co-evolving agentic AI system that allows humans to ask direct research questions, automatically orchestrates workflow and invokes tools as needed, and conducts analyses where experts can visualize intermediate results and refine them. With transparent multi-level adaptation, it delivers accurate results in unseen disease contexts within minutes without massive datasets or retraining. 
+## 1. Overview
 
-In colon cancer, TissueLab reached **94.9% accuracy** in neoplastic cell quantification within 10-30 minutes of feedback, outperforming VLM baselines. In lymph node metastasis classification, it distilled corrective skills from errors, raising correlation **from 0.827 to 0.933** without modifying the underlying models. On tubule formation scoring, it co-evolved its workflow over 20 rounds to **macro-AUC 0.836**, surpassing human-designed workflows and matching training-based adaptation. Frozen workflows retained these gains on external cohorts across institutions and platforms. 
+**Results in the paper**
+
+| Task | Result |
+| --- | --- |
+| Neoplastic cell quantification, colon cancer | **94.9%** accuracy after 10–30 minutes of feedback, ahead of VLM baselines |
+| Lymph node metastasis classification | Correlation **0.827 → 0.933** from distilled corrective skills, models unchanged |
+| Tubule formation scoring | **Macro-AUC 0.836** after 20 rounds of workflow co-evolution, matching training-based adaptation |
+
+**Features**
+
+| Feature | What it does |
+| --- | --- |
+| Question answering | Ask in plain language about whole-slide images and radiology volumes |
+| Agentic workflows | The agent plans, runs and explains multi-step analyses |
+| Interactive analysis | Every intermediate result is shown on the image and can be corrected |
+| Cross-domain tools | Pathology, radiology and spatial omics task nodes |
+| Active learning | Pixel-level corrections retrain classifiers within the session |
+| Open source | A sustainable ecosystem for computational research and clinical adoption |
+
+<details>
+<summary><b>Abstract</b></summary>
+
+Agentic AI is rapidly advancing in healthcare and biomedical research. End-to-end vision-language models (VLM) like GPT-5, trained on image-text alignment, are limited in multi-step quantitative reasoning, and current agentic systems built on fixed toolboxes or VLM dialogues lack mechanisms to refine their analytical reasoning under expert feedback.
+
+Here we present "TissueLab", a co-evolving agentic AI system that allows humans to ask direct research questions, automatically orchestrates workflow and invokes tools as needed, and conducts analyses where experts can visualize intermediate results and refine them. With transparent multi-level adaptation, it delivers accurate results in unseen disease contexts within minutes without massive datasets or retraining.
+
+In colon cancer, TissueLab reached 94.9% accuracy in neoplastic cell quantification within 10-30 minutes of feedback, outperforming VLM baselines. In lymph node metastasis classification, it distilled corrective skills from errors, raising correlation from 0.827 to 0.933 without modifying the underlying models. On tubule formation scoring, it co-evolved its workflow over 20 rounds to macro-AUC 0.836, surpassing human-designed workflows and matching training-based adaptation. Frozen workflows retained these gains on external cohorts across institutions and platforms.
 
 Released as a publicly available ecosystem, TissueLab can accelerate computational research and translational adoption in medical imaging and provide a foundation for transparent and reproducible medical AI.
 
-### Key Features
-- **Direct Question-Answering**: Ask natural language questions about medical images
-- **Automatic Workflow Generation**: AI-powered planning and execution of analysis workflows
-- **Real-time Interactive Analysis**: Visualize intermediate results and refine analyses
-- **Cross-domain Integration**: Pathology, radiology, and spatial omics tools
-- **Continuous Learning**: Evolves with clinician feedback through active learning
-- **Fully Local**: One service, one local user — no cloud account, no database, no telemetry
-- **Open Source**: Sustainable ecosystem for computational research and clinical adoption
+</details>
 
-## Quick Start
+**Demo videos:** [tool-level co-evolution](tutorials/Tool-level%20co-evolving%20demo_v2.mp4) · [TL Coscientist in the app](tutorials/TissueLab_Research_Demo_v2.mp4)
 
-### Prerequisites
+## 2. Quick start
 
-- **Node.js** v24+ ([Download](https://nodejs.org/en/download/))
-- **Python** 3.11 with conda (or any virtualenv)
-- **NVIDIA GPU** recommended for the task nodes (the service itself runs on CPU)
-- **Docker Engine** required for the **Research / Discovery** panel; optional for ordinary chat code execution. See [Docker setup](#4-docker-setup).
+### 2.1 Prerequisites
 
-### 1. Clone and Setup
+| Requirement | Version | Needed for |
+| --- | --- | --- |
+| Node.js | 24+ ([download](https://nodejs.org/en/download/)) | Electron shell and renderer |
+| Python | 3.11, with conda or any virtualenv | The TissueLab service |
+| libvips | Full build (see below) | `.svs`, `.ndpi`, `.mrxs` and JPEG-2000 TIFF slides |
+| NVIDIA GPU | Recommended | Task nodes (the service itself runs on CPU) |
+| Docker | Engine or Desktop | Research panel ([section 4](#4-docker-and-the-research-panel)) |
+
+libvips: `brew install vips` on macOS; on Windows run `python scripts/fetch_libvips.py` in `app/service` after step 2.2.
+
+### 2.2 Install
 
 ```bash
 git clone https://github.com/zhihuanglab/TissueLab.git
@@ -67,483 +115,342 @@ cd TissueLab/app
 
 # Electron shell + renderer
 npm install
-cd render && npm install && cd ..
+cd render && npm install
+cp .env.example .env.local                # local service + sign-in settings
+cd ..
 
 # Python service
 cd service
 conda create -n tissuelab python=3.11
 conda activate tissuelab
-pip install -r requirements-windows.txt   # or requirements-macos.txt / requirements-linux.txt
+pip install -r requirements-macos.txt     # or requirements-windows.txt / requirements-linux.txt
 cp .env.example .env.local                # optional: add OPENAI_API_KEY for the agent
-cd ..
 ```
 
-Slides in `.svs` / `.ndpi` / `.mrxs` and JPEG-2000 TIFFs need a full libvips build:
-run `python scripts/fetch_libvips.py` in `app/service` on Windows, `brew install vips`
-on macOS.
+### 2.3 Run
 
-### 2. Launch TissueLab
-
-Frontend and backend run as separate processes; start each in its own terminal.
+Start the service and the app in two terminals.
 
 ```bash
-# Terminal 1 — the Python service (http://127.0.0.1:5001)
+# Terminal 1: Python service on http://127.0.0.1:5001
 cd app/service
 python main.py
-# equivalent from app/: npm run start-backend
 ```
 
 ```bash
-# Terminal 2 — desktop app (Electron + Next.js dev server with hot reload)
+# Terminal 2: Electron + Next.js dev server with hot reload
 cd app
 npm run dev
 ```
 
-For a production-style desktop run: `npm run build && npm start`. To use the renderer in a
-browser instead of Electron: `cd app/render && npm run dev` and open http://localhost:3000.
+| Want to… | Do this |
+| --- | --- |
+| Run a production-style desktop build | `npm run build && npm start` in `app/` |
+| Use the renderer in a browser | `cd app/render && npm run dev`, then open http://localhost:3000 |
+| Change port, bind address or data folder | `python main.py --port N --host H --service-root DIR` |
 
-`main.py` also takes `--port N`, `--host H` and `--service-root DIR`. The service listens on
-`127.0.0.1` only and performs no authentication, so pass `--host 0.0.0.0` only on a network you
-trust (see [docs/local-mode.md](docs/local-mode.md)).
+> [!WARNING]
+> The service performs no authentication and listens on `127.0.0.1` by default. Pass `--host 0.0.0.0` only on a network you trust. See [docs/local-mode.md](docs/local-mode.md).
 
-### 3. Configure Environment (Optional)
+## 3. Configuration
 
-**By default**, TissueLab ships with a working configuration — no additional setup is needed to
-run. Both sides read one `.env` file each; anything can be overridden in `.env.local`.
+Everything works with the defaults. Changes go in `.env.local` files, which are gitignored.
 
-**Backend** — `app/service/.env.local` (copy of `.env.example`, gitignored). The LLM connection (endpoint, API key, model, protocol, and a separate one for the Research panel) can also be set in the app under **Preferences → AI Models** (the gear next to Login): saved to `<service root>/storage/llm_settings.json`, applied immediately, and taking precedence over `.env.local`; a cleared field falls back to it.
+The LLM connection, including a separate one for the Research panel, can also be set in the app under **Preferences → AI Models**. It is saved to `<service root>/storage/llm_settings.json` and takes precedence over `.env.local`.
 
-| Variable | Purpose |
-|----------|---------|
-| `OPENAI_API_KEY` | Enables the LLM agent (planning, chat, code generation). Without it the viewer, task nodes, classifiers and workflows still work; agent routes return a clear "not configured" message. Any non-empty value is fine for servers that do not check keys. |
-| `OPENAI_BASE_URL` | Any OpenAI-compatible server: vLLM, Ollama, LM Studio, llama.cpp, LiteLLM, SGLang… (e.g. `http://localhost:11434/v1`). |
-| `LLM_MODEL` | Model name on that server, used by every role unless overridden. Defaults to `gpt-5.2` on OpenAI. |
-| `LLM_API` | `chat` (Chat Completions, the default for any custom base URL) or `responses` (OpenAI's Responses API, the default on api.openai.com). Structured output falls back automatically for servers that reject `json_schema`. |
-| `WORKFLOW_MODEL`, `CHAT_MODEL`, `CODE_MODEL`, `RANKING_MODEL`, `OPENAI_MODEL_ROUTER`, `OPENAI_VISION_MODEL` | Per-role model overrides. |
-| `TL_SERVICE_ROOT` | Where `storage/` lives (slides, registry, logs). The Electron app sets it to its per-user data folder. |
-| `TL_HOST` | Bind address, default `127.0.0.1`. |
-| `PUBLIC_DATA_PATH` | Extra read-only data folder shown as `samples/Data`. |
-| `TL_BUNDLE_BASE_URL` | HTTPS host for task node bundles (catalog + archives). |
-| `CODEEXEC_DOCKER` | Optional setting for ordinary chat code execution. Leave it as `auto` (the default) unless you need to change the Docker behavior. Research always requires Docker. |
+### 3.1 Service
 
-**Frontend** — `app/render/.env` (overridable in `.env.local`):
+Set in `app/service/.env.local`.
 
 | Variable | Purpose |
-|----------|---------|
-| `PUBLIC_AI_SERVICE_API_ENDPOINT`, `PUBLIC_AI_SERVICE_SOCKET_ENDPOINT` | The local service. Defaults `http://127.0.0.1:5001/api` and `ws://127.0.0.1:5001/ws`. |
-| `PUBLIC_COMMUNITY_API_ENDPOINT` | The hosted TissueLab community (Ctrl Service) that the Community page browses and publishes to. Default `https://ctrl.vlm.ai/api`. Requires signing in with a TissueLab account. |
-| `NEXT_PUBLIC_FIREBASE_*`, `NEXT_PUBLIC_GOOGLE_CLIENT_ID` | Public web-client identifiers of the hosted TissueLab project, used only for the community sign-in (Firebase Auth; Google PKCE flow on the desktop). |
+| --- | --- |
+| `OPENAI_API_KEY` | Enables the LLM agent. Everything else works without it. Any non-empty value works for servers that do not check keys. |
+| `OPENAI_BASE_URL` | Any OpenAI-compatible server (vLLM, Ollama, LM Studio, …), e.g. `http://localhost:11434/v1` |
+| `LLM_MODEL` | Model used by every role unless overridden. Default `gpt-5.2` on OpenAI. |
+| `LLM_API` | `chat` (default for custom base URLs) or `responses` (default on api.openai.com) |
+| `TL_SERVICE_ROOT` | Where `storage/` lives (slides, registry, logs); the desktop app uses its per-user data folder |
+| `TL_HOST` | Bind address, default `127.0.0.1` |
+| `PUBLIC_DATA_PATH` | Extra read-only data folder shown as `samples/Data` |
+| `TL_BUNDLE_BASE_URL` | HTTPS host for task node bundles (catalog + archives) |
+| `CODEEXEC_DOCKER` | Whether chat code execution uses Docker; default `auto` |
 
-### 4. Docker setup
+Per-role model overrides: `WORKFLOW_MODEL`, `CHAT_MODEL`, `CODE_MODEL`, `RANKING_MODEL`, `OPENAI_MODEL_ROUTER`, `OPENAI_VISION_MODEL`.
 
-Docker is required only when using the **Research / Discovery** panel. Ordinary chat and the
-main viewer can run without Docker.
+### 3.2 Renderer
 
-#### Install and verify Docker
+Set in `app/render/.env.local` (copied from `.env.example` during install).
 
-Docker Desktop is recommended on Windows and macOS. Linux users can install Docker Engine.
+| Variable | Purpose |
+| --- | --- |
+| `PUBLIC_AI_SERVICE_API_ENDPOINT` · `PUBLIC_AI_SERVICE_SOCKET_ENDPOINT` | The local service, `http://127.0.0.1:5001/api` and `ws://127.0.0.1:5001/ws` |
+| `PUBLIC_COMMUNITY_API_ENDPOINT` | Hosted Community API, `https://ctrl.vlm.ai/api` |
+| `NEXT_PUBLIC_FIREBASE_*` · `NEXT_PUBLIC_GOOGLE_CLIENT_ID` | Public identifiers of the hosted TissueLab Firebase project (sign-in, profile) |
 
-**Windows (PowerShell)**
+## 4. Docker and the Research panel
 
-```powershell
-winget install --id Docker.DockerDesktop --exact --source winget
+Only the **Research** panel needs Docker.
+
+| Platform | Install |
+| --- | --- |
+| Windows | `winget install --id Docker.DockerDesktop --exact --source winget`, then open Docker Desktop. If WSL is missing, run `wsl --install` in an administrator PowerShell and restart. |
+| macOS | `brew install --cask docker-desktop && open -a Docker`, or the [Docker Desktop installer](https://docs.docker.com/desktop/setup/install/mac-install/) |
+| Linux | [Docker Engine installation guide](https://docs.docker.com/engine/install/) |
+
+Check that `docker version` shows both **Client** and **Server** (if `docker` is not recognized, open a new terminal; if **Server** is missing, start Docker and wait), then:
+
+1. Set an LLM connection in **Preferences → AI Models**.
+2. Open a workspace with slides and a patient/cohort CSV.
+3. Click **Start Research**. The first run sets up its environment and takes a few minutes.
+
+Instructions come from `program.md`; with several cohort CSVs, set `cohort_file` in its YAML header. If Docker was installed while TissueLab was open, restart TissueLab.
+
+## 5. Architecture
+
+```mermaid
+flowchart TD
+    E["<b>Electron shell</b><br/>app/electron"]
+    R["<b>Next.js renderer</b><br/>app/render"]
+    S["<b>TissueLab service</b><br/>app/service · 127.0.0.1:5001"]
+    N["<b>Task nodes</b><br/>own conda environments"]
+    D[("Local disk<br/>Zarr sidecars + JSON stores")]
+    L["LLM endpoint<br/>OpenAI or compatible"]
+    C["TissueLab cloud<br/>Firebase Auth · Firestore · Community API"]
+
+    E -->|"IPC / preload bridge"| R
+    R -->|"REST + WebSocket"| S
+    S -->|"init · read · execute"| N
+    S --> D
+    S -.->|"optional"| L
+    R -.->|"sign-in, profile, Community"| C
+
+    classDef ui fill:#e8edf3,stroke:#64748b,color:#18283a
+    classDef core fill:#d2eee9,stroke:#238477,color:#123b36
+    classDef ext fill:#e1ebff,stroke:#526fbc,color:#1e3660
+    class E,R ui
+    class S,D core
+    class N,L,C ext
 ```
 
-Open Docker Desktop and wait until it is ready. If WSL is not installed, run `wsl --install` in
-an administrator PowerShell and restart Windows if prompted.
+| Layer | Highlights |
+| --- | --- |
+| **Desktop** (Electron) | Cross-platform desktop app · secure native access to medical image files · downloads, installs and starts task node environments |
+| **Frontend** (Next.js + React) | Modern React UI · real-time image visualization · interactive annotation tools · responsive design for medical workflows |
+| **Backend** (Python + FastAPI) | Medical image processing and tile rendering · workflow runtime driving task nodes · REST + WebSocket for live updates · LLM agent for planning, chat and code generation · active learning for continuous classifier improvement |
 
-**macOS**
+Workflow history, feedback preferences and the agent's learned corrections are JSON files under `<service root>/storage/`.
 
-```bash
-brew install --cask docker-desktop
-open -a Docker
-```
-
-Alternatively, install the appropriate [Docker Desktop for Mac](https://docs.docker.com/desktop/setup/install/mac-install/)
-version manually and open it.
-
-**Linux**
-
-Follow the official [Docker Engine installation guide](https://docs.docker.com/engine/install/).
-
-**Verify on any platform**
+### 5.1 Repository structure
 
 ```text
-docker version
-```
-
-The command must show both a **Client** and a **Server** section. If the **Server** section is
-missing, start Docker Desktop (or the Docker service on Linux) and retry. Restart TissueLab after
-installing Docker while the app was already open.
-
-#### Research / Discovery
-
-After Docker is ready:
-
-1. Set an **OpenAI or OpenAI-compatible** connection and model in **Preferences → AI Models**.
-2. Open a workspace containing slides and a patient/cohort CSV.
-3. Click **Start Research**.
-
-The first run downloads and prepares the required environment automatically, so it may take
-several minutes.
-
-Research instructions are loaded from `program.md`. If multiple cohort CSVs exist, specify
-`cohort_file` in the program YAML header to choose one explicitly.
-
-#### Troubleshooting
-
-- **`docker` is not recognized**: open a new terminal after installing Docker.
-- **Docker is not running**: open Docker Desktop, wait until it is ready, and run `docker version`
-  again.
-- **Research still cannot start**: restart TissueLab after Docker is ready.
-
-## Architecture Overview
-
-TissueLab follows a three-tier architecture, collapsed into a single local process tree in this
-edition:
-
-```
-┌───────────────────────────────────────────────────────────────┐
-│  Electron main process            app/electron/               │
-│  window · file dialogs · task node bundles · service spawn    │
-└───────────────────────────┬───────────────────────────────────┘
-                            │ IPC / preload bridge
-┌───────────────────────────▼───────────────────────────────────┐
-│  Next.js renderer                 app/render/        :3000    │
-│  React 19 · OpenSeadragon · NiiVue · Zustand + Redux Toolkit  │
-└───────────────────────────┬───────────────────────────────────┘
-                            │ REST + WebSocket
-┌───────────────────────────▼───────────────────────────────────┐
-│  TissueLab service            app/service/   127.0.0.1:5001   │
-│  slide & volume I/O · tile rendering · segmentation overlays  │
-│  classifiers · workflow runtime + task nodes · code sandbox   │
-│  LLM agent (/api/agent) · file manager (/api/fm) · profile    │
-└───────────────────────────┬───────────────────────────────────┘
-                            ▼
-              Zarr sidecars + JSON stores on local disk
-```
-
-### Desktop Layer (Electron)
-- **Cross-platform desktop application**: Windows, macOS, Linux
-- **Secure file system access**: native handling of medical images
-- **Hospital firewall compatibility**: nothing leaves the machine by default
-- **Task node management**: downloads, installs and spawns model environments
-
-### Frontend Layer (Next.js + React)
-- **Modern React-based UI**
-- **Real-time image visualization**
-- **Interactive annotation tools**
-- **Responsive design for medical workflows**
-
-### Backend Layer (Python + FastAPI)
-- **Medical image processing** and tile rendering
-- **Workflow runtime** driving task nodes in separate conda environments
-- **RESTful API + WebSocket services** for live updates
-- **Local LLM agent** for planning, chat and code generation
-- **Active learning** for continuous classifier improvement
-
-The service folds in the parts of the hosted control plane a local installation needs — the
-LLM agent, the file manager and a local profile. Workflow history, feedback preferences and
-the agent's learned corrections are JSON documents under `app/service/storage/users/local/`.
-
-## Project Structure
-
-```
 TissueLab/
 ├── app/
-│   ├── electron/            # Electron main process, preload bridge, task node helpers
-│   ├── render/              # Next.js renderer (pages router)
-│   │   ├── components/      # React components (dashboard, imageViewer, community, ui)
-│   │   ├── pages/           # dashboard.tsx · imageViewer.tsx · community.tsx
-│   │   │                    # datasets.tsx · profile/ · legal.tsx
-│   │   ├── hooks/           # Custom React hooks
-│   │   ├── services/        # API service layer
-│   │   ├── store/           # State management
-│   │   ├── utils/           # Utility functions
-│   │   └── types/           # TypeScript definitions
-│   └── service/             # Python service (FastAPI)
-│       ├── main.py          # entry point: python main.py [--port N] [--host H] [--service-root DIR]
-│       ├── app/api/         # routes: tasks, load, seg, data, thumbnail, radiology, review,
-│       │                    #         activation, feedback, history, agent, file_manager, users
-│       ├── app/services/    # slide I/O, segmentation, workflow runtime, code sandbox,
-│       │                    #         agent/, file_manager/, users
-│       │   └── agent/       # workflow + verification agents, discovery/ (Research panel),
-│       │                    # discovery_agent/ and reflector_agent/ (co-evolution experiments, CLI)
-│       ├── app/core/        # settings, identity, access guards, response envelope
-│       ├── app/config/      # path_config (storage roots + ACL), zarr layout
-│       └── scripts/         # maintenance scripts
-├── docs/                    # local-mode.md
-├── tests/                   # backend, frontend unit/e2e, smoke
-└── tutorials/               # local demo videos
+│   ├── electron/          Windows/macOS/Linux desktop shell; starts the bundled service
+│   ├── render/            Next.js renderer (React 19, OpenSeadragon, NiiVue)
+│   └── service/           Python service (FastAPI)
+│       ├── main.py
+│       ├── app/api/       HTTP routes (below)
+│       ├── app/services/  slide I/O, segmentation, classifiers, workflows, code sandbox
+│       │   └── agent/     LLM agent, Research panel, paper CLIs
+│       └── scripts/       libvips fetcher, Zarr maintenance
+├── docs/                  local-mode.md
+└── tutorials/             demo videos
 ```
 
-## API Endpoints
-- `/api/tasks` — Workflow orchestration, node registration, classifier I/O
-- `/api/seg` — Segmentation requests and result retrieval
-- `/api/load` — Image / tile loading
-- `/api/data` — Dataset & file metadata
-- `/api/radiology` — Volumetric (NiiVue) workflows
-- `/api/review` — Review / annotation workflow
-- `/api/activation` — TaskNode activation status (SSE)
-- `/api/thumbnail` — Thumbnail generation
-- `/api/feedback` — Feedback preferences
-- `/api/workflow_history` — Workflow history
-- `/api/agent` — Local LLM agent and discovery sessions
-- `/api/fm` — File manager
-- `/api/users` — Local profile
-- `/ws` — WebSocket connections (segmentation, thumbnail, presence, atlas, keywords)
+### 5.2 API
 
-## Task Nodes
+| Route | Purpose |
+| --- | --- |
+| `/api/tasks` | Workflow orchestration, node registration, classifier I/O |
+| `/api/seg` | Segmentation requests and results |
+| `/api/load` · `/api/thumbnail` | Image, tile and thumbnail loading |
+| `/api/data` | Dataset and file metadata |
+| `/api/radiology` | Volumetric (NiiVue) workflows |
+| `/api/review` | Review and annotation |
+| `/api/activation` | Task node activation status (SSE) |
+| `/api/feedback` · `/api/workflow_history` | Feedback preferences, workflow history |
+| `/api/agent` | LLM agent and Research sessions |
+| `/api/fm` · `/api/users` | File manager, local profile |
+| `/ws` | WebSocket: segmentation, thumbnails, presence |
 
-Model inference runs in separate conda environments ("task nodes") spawned by the service.
-Install them from the **Models** page in the app (pre-built bundles for Windows and macOS, or
-register a custom node pointing at a conda environment), or follow the
-[Tissuelab-Model-Zoo](https://github.com/zhihuanglab/Tissuelab-Model-Zoo).
+## 6. Task nodes
 
-### Activating a Model Zoo node
+Model inference runs in **task nodes**: separate conda environments that the service starts and calls over HTTP. Nodes are managed on the **Community** page; pre-built bundles (Windows, macOS) install from there.
 
-Nodes without a pre-built bundle (e.g. TotalSegmentator, Ark+, CheXzero) are already listed
-on the **Models** page. To use one, clone the
-[Model Zoo](https://github.com/zhihuanglab/Tissuelab-Model-Zoo) on the machine that runs the
-TissueLab service, create a conda environment from the node's `requirements.txt`, then click
-**Activate** on the node and point *Service Path* at its `*_tasknode.py` with that environment.
-Weights, inputs and outputs are described in each node's README in the Model Zoo. The
-activation is remembered for later launches.
+### 6.1 Activate a Model Zoo node
 
-## Reproducing the Co-evolution Experiments
+Nodes without a bundle (e.g. TotalSegmentator, Ark+, CheXzero) are listed but inactive.
 
-TissueLab adapts at three levels (paper: *Model-level*, *Strategy-level* and *Slide-level
-co-evolution*; Methods, *Multi-level co-evolution mechanism*). Everything that improves a single
-analysis — fine-tuning the recognition models and improving the agent's ability on your own slides —
-is done in the app. The two cohort-scale co-evolution experiments of the paper, which iterate over a
-whole training set against ground truth, ship as command-line modules so they can be re-run exactly.
+1. Clone the [Model Zoo](https://github.com/zhihuanglab/Tissuelab-Model-Zoo) on the machine that runs the service.
+2. Create a conda environment from the node's `requirements.txt`.
+3. Click **Activate** on the node, then choose its `*_tasknode.py` and that environment.
 
-### In the app
+The activation is remembered across launches. Each node's README describes its weights, inputs and outputs.
 
-| Level | What you do | Where |
-|---|---|---|
-| **Model-level** (Fig. 5, Supplementary Fig. 5) | Run a segmentation / classification task node, correct the wrong patches or cells with the annotation tools, retrain. Only a lightweight head on the frozen model is updated, so the corrected prediction appears on the same slide within the session; the classifier is saved and reused on later slides. | Image viewer → Review / Workflow graph (active learning); `tutorials/Tool-level co-evolving demo_v2.mp4` |
-| **Strategy-level, model selection** | Ask the question in the chat, judge the result; the agent's model choice and its learned corrections follow your feedback and are kept under `app/service/storage/users/local/`. | Image viewer → Agent |
-| **Slide-level discovery** (SEA-AD biomarker search) | Open a workspace with slides and a cohort CSV, click **Start Research**; each round proposes, runs and judges candidate measurements in a sandbox. | Research panel (needs Docker, see above); `tutorials/TissueLab_Research_Demo_v2.mp4` |
+## 7. Integrate your own model
 
-### From the command line
+TissueLab supports seamless integration of custom AI models into the co-evolving agentic system: train your own models, collect data, and contribute to the ecosystem. Wrap your model as a task node and it becomes a tool the agent can plan with, alongside the built-in ones.
 
-Both modules live in `app/service/app/services/agent/`, read their API key from
-`app/service/.env.local`, and take an *experiment folder* (`GT.csv`, `problem.md`, per-case data).
-The per-case data is the app's own output for each slide (for the lymph node experiment,
-`python -m app.services.patch_regions` turns a classified slide's zarr store into a case folder).
-The exact layout, every option and the run-directory contents are in each module's README.
+```mermaid
+flowchart LR
+    M["Your model"] --> N["Task node service<br/>init · read · execute"]
+    N --> R["Register in TissueLab<br/>Upload New Model"]
+    R --> W["Agent workflows<br/>+ active learning"]
+    W --> C["Share the classifier<br/>on Community"]
 
-| Experiment | Module | Command |
-|---|---|---|
-| **Strategy-level**: corrective skills + VLM reflector, lymph node metastasis (Section 2.6) | [`reflector_agent/`](app/service/app/services/agent/reflector_agent/README.md) | `python -m app.services.agent.reflector_agent bootstrap` / `learn` / `filter-all` / `evaluate` |
-| **Slide-level**: workflow co-evolution against ground truth, tubule formation scoring (Section 2.7) | [`discovery_agent/`](app/service/app/services/agent/discovery_agent/README.md) | `python -m app.services.agent.discovery_agent --training-dir <dir> --name agent_1 --auto 20` |
-
-```bash
-cd app/service
-# strategy-level, step 0: one case folder per slide from the app's patch classification
-# (slide + its companion zarr store -> contours JSON, overview, per-region crops), plus GT.csv and problem.md
-python -m app.services.patch_regions --zarr /data/LNCO2/<slide>.ndpi.zarr --slide /data/LNCO2/<slide>.ndpi \
-        --name <slide> --out-dir /data/ln/cases/<slide> \
-        --classes "lymphnode_contours=Lymph node,tumor_contours=Tumor" --crop lymphnode_contours
-# strategy-level: score the shipped skills, run the reflector over the cohort, score again
-S=app/services/agent/reflector_agent/skills/lymph_node_metastasis
-python -m app.services.agent.reflector_agent evaluate   --training-dir /data/ln --analysis $S/analysis_with_skills_2.py
-python -m app.services.agent.reflector_agent filter-all --training-dir /data/ln --out /data/ln_filtered --prompt $S/reflector_prompt.json
-python -m app.services.agent.reflector_agent evaluate   --training-dir /data/ln_filtered --analysis $S/analysis_with_skills_2.py
-# strategy-level from scratch: learn the skills again from the skill-free base script (or let the LLM
-# write that script from problem.md first with `bootstrap`), then score the result
-python -m app.services.agent.reflector_agent learn      --training-dir /data/ln --analysis $S/analysis_base.py --name relearn --rounds 5
-python -m app.services.agent.reflector_agent evaluate   --training-dir /data/ln --analysis /data/ln/relearn/analysis_current.py
-# slide-level: 20 rounds of workflow refinement on the tubule training folder
-# (task files problem.md / human_insights.md come from TissueLab-Experiment, "Tubule Score/agent/")
-pip install anthropic
-cp "<TissueLab-Experiment>/Tubule Score/agent/"{problem.md,human_insights.md} /data/tubule/train/
-python -m app.services.agent.discovery_agent --training-dir /data/tubule/train --name my_run --auto 20
-# --name is the run folder: the round-N workflow is /data/tubule/train/my_run/rounds/roundN.py, the trajectory experiment_log.txt
+    classDef step fill:#d2eee9,stroke:#238477,color:#123b36
+    class M,N,R,W,C step
 ```
 
-**Preprocessed inputs.** Both experiments start from the app's per-slide outputs (patch
-embeddings and classifications, nuclei segmentation, region masks), and producing those for a whole
-cohort is the expensive step. The
-[TissueLab-Experiment](https://github.com/zhihuanglab/TissueLab-Experiment) repository therefore
-links reproducibility bundles (Google Drive) with these intermediate results for the lymph node
-metastasis (LNCO2) and tubule score (TCGA-BRCA) experiments, together with the task files and the
-per-round results of the published runs, so the command-line part can be run and compared without
-re-processing the slides.
+### 7.1 Write the node
 
-The reflector module uses the OpenAI-compatible connection of the service (`OPENAI_API_KEY`,
-default model `gpt-5.4`); the discovery agent uses `claude-opus-4-6` through the `anthropic` SDK
-(`ANTHROPIC_API_KEY`), as in the paper. `reflector_agent/skills/lymph_node_metastasis/` ships the
-knowledge base learned in the published run (Skills 1 and 2, the analysis code and the reflector
-prompt), so the paper's final configuration can be scored without any LLM call, and the skill-free
-base script the learning started from, so the skills can be learned again from scratch: each round
-reflects on the misclassified slides with their thumbnails, proposes one rule, and keeps it only if it
-fixes at least one slide and breaks none. `learn` writes the accepted rules, their rationale, evidence
-and code to `<training-dir>/<name>/knowledge_base/knowledge.md`.
+A task node is an HTTP service with these endpoints:
 
-## Integrate Your Own Model
-
-TissueLab supports seamless integration of custom AI models into our co-evolving agentic AI
-system. You can train your own models, collect data, and contribute to the ecosystem.
-
-### Model Integration Pipeline
-
-To integrate your custom model, create a FastAPI service with the following endpoints:
-
-#### Required API Endpoints
+| Endpoint | Method | Purpose |
+| --- | --- | --- |
+| `/init` | POST | Load the model with a configuration |
+| `/read` | GET | Describe the inputs it expects |
+| `/execute` | POST | Run the model and return results |
+| `/progress` | GET | Optional: progress as Server-Sent Events |
+| `/cancel` | POST | Optional: stop a running job |
 
 ```python
+from typing import Any, Dict
 from fastapi import FastAPI
-from pydantic import BaseModel
-from typing import Dict, Any, Optional
-import asyncio
 
 app = FastAPI()
 
-# 1. Model Initialization
 @app.post("/init")
-async def init_model(config: Dict[str, Any]):
-    """
-    Initialize your model with configuration
-    Returns: Model instance and metadata
-    """
-    # Your model initialization logic
-    pass
+async def init_model(config: Dict[str, Any]): ...      # load weights
 
-# 2. Input Requirements
 @app.get("/read")
-async def get_input_requirements():
-    """
-    Define what inputs your model expects
-    Returns: Input schema and requirements
-    """
-    pass
+async def input_requirements(): ...                    # input schema
 
-# 3. Model Execution
 @app.post("/execute")
-async def execute_model(input_data: Dict[str, Any]):
-    """
-    Run your model on the provided input
-    Returns: Model predictions and results
-    """
-    # Your model inference logic
-    pass
-
-# 4. Progress Tracking (Optional)
-@app.get("/progress")
-async def get_progress():
-    """
-    Server-Sent Events for progress tracking
-    Returns: Real-time progress updates
-    """
-    # SSE implementation for progress tracking
-    pass
+async def execute(input_data: Dict[str, Any]): ...     # run inference, write results
 ```
 
-### Integration Resources
+Start from a [Model Zoo](https://github.com/zhihuanglab/Tissuelab-Model-Zoo) node: it already reads and writes TissueLab's Zarr layout. The [TissueLab SDK](https://github.com/zhihuanglab/TissueLab-SDK) (`pip install tissuelab-sdk`) has ready-made image loading, pre- and post-processing.
 
-#### 1. **TissueLab Model Zoo**
-Reference implementation and examples:
-- **GitHub**: [https://github.com/zhihuanglab/Tissuelab-Model-Zoo](https://github.com/zhihuanglab/Tissuelab-Model-Zoo)
-- **Purpose**: See how other models are integrated
-- **Examples**: Complete model integration examples
+### 7.2 Register it
 
-TissueLab uses Zarr as its on-disk container format. The latest Model Zoo is compatible out of the box.
+Open **Community → Factories → Upload New Model**, give the node a name and its script path, and optionally a `requirements.txt`. A conda environment is created if you do not pick one.
 
-#### 2. **TissueLab SDK**
-Pre-built image processing utilities:
-- **GitHub**: [https://github.com/zhihuanglab/TissueLab-SDK](https://github.com/zhihuanglab/TissueLab-SDK)
-- **Purpose**: Reduce development costs with ready-to-use image processing
-- **Features**: Image loading, preprocessing, postprocessing utilities
+### 7.3 Walking toward clinical intelligence
 
-#### Integration Workflow
+- **Label data** with TissueLab's annotation tools.
+- **Collect data efficiently** with active learning.
+- **Keep the classifier**: it is saved as a `.tlcls` file.
+- **Contribute to the ecosystem**: upload it to the **Community** page (TissueLab account required) so everyone can build on it and improve it further.
 
-##### Step 1: Develop Your Model Service
+## 8. Reproducing the co-evolution experiments
+
+Improving a single analysis happens in the app. The paper's two cohort-scale experiments, which iterate over a training set against ground truth, ship as command-line modules so they can be re-run exactly.
+
+### 8.1 In the app
+
+| Level | What you do | Where |
+| --- | --- | --- |
+| **Model-level** (Fig. 5, Supp. Fig. 5) | Correct wrong patches or cells and retrain. Only a light head on the frozen model changes, so the fix shows on the same slide; the classifier is reused on later slides. | Image viewer → Review / Workflow graph |
+| **Strategy-level** (model selection) | Ask in chat and judge the result; the agent's model choice and corrections follow your feedback. | Image viewer → Agent |
+| **Slide-level** (SEA-AD biomarker discovery) | Click **Start Research** on a workspace with slides and a cohort CSV; each round proposes, runs and judges candidate measurements. | Research panel |
+
+### 8.2 From the command line
+
+| Experiment | Module | LLM |
+| --- | --- | --- |
+| **Strategy-level**: corrective skills + VLM reflector, lymph node metastasis (Section 2.6) | [`reflector_agent/`](app/service/app/services/agent/reflector_agent/README.md): `bootstrap` · `learn` · `filter-all` · `evaluate` | Service's OpenAI-compatible connection, default `gpt-5.4` |
+| **Slide-level**: workflow co-evolution against ground truth, tubule formation (Section 2.7) | [`discovery_agent/`](app/service/app/services/agent/discovery_agent/README.md) | `claude-opus-4-6` via the `anthropic` SDK (`ANTHROPIC_API_KEY`), as in the paper |
+
+Both read keys from `app/service/.env.local` and take an experiment folder (`GT.csv`, `problem.md`, one folder of app outputs per slide); each module's README has the details. Producing those per-slide outputs is the expensive step, so [TissueLab-Experiment](https://github.com/zhihuanglab/TissueLab-Experiment) links ready-made bundles (Google Drive) for the lymph node (LNCO2) and tubule (TCGA-BRCA) cohorts: patch embeddings and classifications, nuclei segmentation and region masks, plus the published runs' task files and results.
+
+**Strategy-level: score the published skills.** `reflector_agent/skills/lymph_node_metastasis/` ships the learned knowledge base (Skills 1 and 2, the analysis code, the reflector prompt), so the paper's final configuration scores without any LLM call.
+
 ```bash
-# Create your FastAPI service
-pip install fastapi uvicorn tissuelab-sdk
+cd app/service
 
-# Implement the required endpoints
-# Reference: https://github.com/zhihuanglab/Tissuelab-Model-Zoo
+# Step 0: one case folder per slide from the app's patch classification
+# (slide + zarr store -> contours JSON, overview, crops); then add GT.csv and problem.md
+python -m app.services.patch_regions \
+  --zarr /data/LNCO2/<slide>.ndpi.zarr --slide /data/LNCO2/<slide>.ndpi \
+  --name <slide> --out-dir /data/ln/cases/<slide> \
+  --classes "lymphnode_contours=Lymph node,tumor_contours=Tumor" --crop lymphnode_contours
+
+# Score the shipped skills, run the reflector over the cohort, score again
+S=app/services/agent/reflector_agent/skills/lymph_node_metastasis
+python -m app.services.agent.reflector_agent evaluate \
+  --training-dir /data/ln --analysis $S/analysis_with_skills_2.py
+python -m app.services.agent.reflector_agent filter-all \
+  --training-dir /data/ln --out /data/ln_filtered --prompt $S/reflector_prompt.json
+python -m app.services.agent.reflector_agent evaluate \
+  --training-dir /data/ln_filtered --analysis $S/analysis_with_skills_2.py
 ```
 
-##### Step 2: Integrate with TissueLab Desktop
-1. **Open TissueLab Desktop**
-2. **Navigate to Community - Factory**
-3. **Click "Add Custom Model"**
-4. **Choose your own pipeline**
-5. **No coding required for integration - one-click integration!**
-
-#### Walking toward clinical intelligence
-- **Use TissueLab's annotation tools** for data labeling
-- **Leverage active learning** for efficient data collection
-- **Export classifier** in standard formats
-- **Contribute to the ecosystem** if you want to share this classifier, everyone can build upon yours, further optimize
-
-## Building Installers
-
-The desktop app bundles a frozen copy of the Python service. Freeze it first, from a **clean**
-environment — the service performs no model inference, so the deep-learning stack (torch,
-transformers, …) belongs to the task node environments and must not be on the packaging
-interpreter (the spec excludes it as a safety net):
+**Strategy-level: learn the skills from scratch.** Each round proposes one rule from the misclassified slides and keeps it only if it fixes at least one and breaks none; results go to `<training-dir>/<name>/knowledge_base/`. `bootstrap` writes the skill-free base script from `problem.md`.
 
 ```bash
+# same shell as above ($S = the shipped skills folder)
+python -m app.services.agent.reflector_agent learn \
+  --training-dir /data/ln --analysis $S/analysis_base.py --name relearn --rounds 5
+python -m app.services.agent.reflector_agent evaluate \
+  --training-dir /data/ln --analysis /data/ln/relearn/analysis_current.py
+```
+
+**Slide-level: 20 rounds of workflow refinement.** Task files come from TissueLab-Experiment, `Tubule Score/agent/`.
+
+```bash
+pip install anthropic
+cp "<TissueLab-Experiment>/Tubule Score/agent/"{problem.md,human_insights.md} /data/tubule/train/
+python -m app.services.agent.discovery_agent \
+  --training-dir /data/tubule/train --name my_run --auto 20
+# round N workflow: my_run/rounds/roundN.py · trajectory: my_run/experiment_log.txt
+```
+
+## 9. Building installers
+
+The desktop app bundles a frozen copy of the service. Freeze it from a **clean** environment: torch and the rest of the deep-learning stack belong in task node environments, not in the installer.
+
+```bash
+# 1. Freeze the service → app/service/dist/TissueLab_AI/
 conda create -n tissuelab-pack python=3.11 && conda activate tissuelab-pack
 cd app/service
 pip install -r requirements-packaging.txt pyinstaller
-python scripts/fetch_libvips.py                          # Windows: the libvips DLLs the spec bundles
-                                                         # macOS: `brew install vips` instead — main_macos.spec
-                                                         # ships that dylib and its modules under _internal/lib/
-pyinstaller --noconfirm --clean main_windows.spec        # or main_macos.spec → dist/TissueLab_AI/
+python scripts/fetch_libvips.py                   # Windows only; on macOS `brew install vips`
+pyinstaller --noconfirm --clean main_windows.spec # or main_macos.spec
 ```
-
-Then build the shell:
 
 ```bash
+# 2. Build the desktop app
 cp -r app/service/dist/TissueLab_AI app/electron/assets/TissueLab_AI
 cd app
-npm run build          # renderer → render/.next/standalone
-npm run dist:win       # dist/TissueLab-Setup-<version>.exe + dist/win-unpacked/
-npm run dist:mac       # DMG
+npm run build      # renderer → render/.next/standalone
+npm run dist:win   # dist/TissueLab-Setup-<version>.exe + dist/win-unpacked/
+npm run dist:mac   # DMG
 ```
 
-An installed app takes the LLM settings from **Preferences → AI Models**, or reads `OPENAI_API_KEY` and the other settings from `<service root>/.env.local`
-(`%APPDATA%\TissueLab\.env.local` on Windows,
-`~/Library/Application Support/TissueLab/.env.local` on macOS); see `app/service/.env.example`.
+An installed app reads `.env.local` from `%APPDATA%\TissueLab\` (Windows) or `~/Library/Application Support/TissueLab/` (macOS), in addition to **Preferences → AI Models**.
+
+---
 
 ## News
 
-- **Sep 24, 2025**. Our paper *"A co-evolving agentic AI system for medical imaging analysis"* has been published on [arXiv:2509.20279](https://arxiv.org/abs/2509.20279).
-- **Sep 29, 2025**. Initial release of the **TissueLab** open-source ecosystem.
+- **Sep 29, 2025** · Initial release of the TissueLab open-source ecosystem.
+- **Sep 24, 2025** · Paper published on [arXiv:2509.20279](https://arxiv.org/abs/2509.20279).
 
 ## Contributing
 
-We welcome contributions from the community. Please open a GitHub Issue to report bugs or discuss a change before sending a pull request.
+Contributions are welcome. Please open a [GitHub Issue](https://github.com/zhihuanglab/TissueLab/issues) to report a bug or discuss a change before sending a pull request.
 
 ## License
 
-This project is licensed under the Penn Academic Software License — see the [LICENSE](LICENSE)
-file for terms. Commercial use requires a separate license from the University of Pennsylvania.
-
-## Contact & Support
-
-- **Paper**: [arXiv:2509.20279](https://arxiv.org/abs/2509.20279)
-- **Issues**: [GitHub Issues](https://github.com/zhihuanglab/TissueLab/issues)
+Penn Academic Software License; see [LICENSE](LICENSE). Commercial use requires a separate license from the University of Pennsylvania.
 
 ## Acknowledgments
 
 We gratefully acknowledge support from our institutions and all contributors. This work represents a collaborative effort to advance medical imaging AI through open-source innovation.
 
-### Institutional Support
-- Department of Pathology, University of Pennsylvania
-- Department of Electrical and System Engineering, University of Pennsylvania
-
-### Community
-- All open-source contributors and the broader medical AI community
-
-### Related Work
-This project builds upon and integrates with various open-source medical imaging tools and frameworks. We thank the developers and researchers who have contributed to the broader ecosystem of medical AI tools.
+- **Institutional support:** Department of Pathology and Department of Electrical and Systems Engineering, University of Pennsylvania
+- **Community:** all open-source contributors and the broader medical AI community
+- **Related work:** TissueLab builds on and integrates with many open-source medical imaging tools and frameworks; we thank the developers and researchers behind them.
 
 ## Citation
 
