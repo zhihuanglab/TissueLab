@@ -23,6 +23,13 @@ def _detail_to_message(detail: Any) -> str:
         return str(detail)
 
 
+def _log_handled(kind: str, status_code: int, what: str) -> None:
+    """A 4xx is the caller's condition (a store not written yet, a bad path),
+    answered as designed; only a 5xx is a fault worth an ERROR line."""
+    log = logger.error if status_code >= 500 else logger.info
+    log(f"Caught {kind}: {status_code} - {what}")
+
+
 async def error_handler(request: Request, exc: Exception):
     path = request.url.path
     is_api = path.startswith("/api")
@@ -34,7 +41,7 @@ async def error_handler(request: Request, exc: Exception):
         )
 
     if isinstance(exc, AppError):
-        logger.error(f"Caught AppError: {exc.error_code} - {exc.message}")
+        _log_handled("AppError", exc.status_code, f"{exc.error_code} - {exc.message}")
         if is_api:
             if exc.status_code in (401, 403):
                 return permission_denied_response(
@@ -61,7 +68,7 @@ async def error_handler(request: Request, exc: Exception):
         )
 
     if isinstance(exc, StarletteHTTPException):
-        logger.error(f"Caught HTTPException: {exc.status_code} - {exc.detail}")
+        _log_handled("HTTPException", exc.status_code, str(exc.detail))
         if is_api:
             if exc.status_code in (401, 403):
                 return permission_denied_response(

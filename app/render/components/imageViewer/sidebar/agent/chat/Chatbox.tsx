@@ -733,10 +733,17 @@ export const Chatbox: React.FC<ChatboxProps> = ({ onWorkflowClick = () => {} }) 
       dispatch(addMessage(workflowMessage));
     } catch (error: any) {
       console.error('[Chatbox] handleSend failed:', error)
-      const detail = error?.message ? `: ${error.message}` : ''
+      // A message from the service already says what failed; only a request
+      // that never got an answer is about reaching the TissueLab service.
+      // (fetch rejects with a TypeError when the request never got an answer.)
+      const detail = !(error instanceof TypeError) && typeof error?.message === 'string'
+        ? error.message.trim()
+        : ''
       const errorMessage: MessageType = {
         id: Date.now() + 1,
-        content: createTextPayload(`An error occurred while connecting to the server${detail}. Please try again later.`),
+        content: createTextPayload(detail
+          ? `An error occurred: ${detail}`
+          : 'Could not reach the TissueLab service. Please try again.'),
         sender: "bot",
         type: "text" as const,
       }
