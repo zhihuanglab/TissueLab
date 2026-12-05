@@ -46,6 +46,26 @@ export function disconnectedModelNodeIds(
 }
 
 /**
+ * Model ids that appear on more than one node. The backend keys a run's steps
+ * and dependencies by model name, so a second NuClass in one workflow folds
+ * into the first and the run is refused (or, in a chain, becomes a cycle).
+ * `except` lists models that are not backend steps (the Coding Agent).
+ */
+export function duplicateModelIds(
+  modelNodes: { modelId?: string }[],
+  except: string[] = []
+): string[] {
+  const seen = new Set<string>();
+  const dupes = new Set<string>();
+  for (const { modelId } of modelNodes) {
+    if (!modelId || except.includes(modelId)) continue;
+    if (seen.has(modelId)) dupes.add(modelId);
+    seen.add(modelId);
+  }
+  return Array.from(dupes);
+}
+
+/**
  * For "Run Workflow", every model node must be part of a directed path from
  * Start to End. A loose node (even a single one) can be run via "Run stage",
  * but should not be submitted as a full workflow.
