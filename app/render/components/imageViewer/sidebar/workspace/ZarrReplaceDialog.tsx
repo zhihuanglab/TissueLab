@@ -327,9 +327,9 @@ const ZarrReplaceDialog: React.FC<ZarrReplaceDialogProps> = ({
             <input
               ref={folderInputRef}
               type="file"
-              // @ts-ignore — webkitdirectory is not in React's types
-              webkitdirectory=""
-              directory=""
+              // Folder-picker attributes; spread so the type check holds whether
+              // or not the installed @types/react declares them.
+              {...{ webkitdirectory: '', directory: '' }}
               multiple
               hidden
               onChange={onFolderInput}

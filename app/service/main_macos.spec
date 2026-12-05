@@ -260,7 +260,7 @@ INFERENCE_STACK_EXCLUDES = [
     "tensorflow", "keras", "jax", "jaxlib", "numba",
     "llvmlite", "dask", "xarray", "csbdeep", "instanseg", "datasets", "einops", "fairscale",
     "shapely", "rasterio", "slideio", "s3fs", "IPython", "jupyter", "notebook", "pytest",
-    # hosted-platform cloud stack — see tests/smoke/smoke_test.py, which fails the bundle on these.
+    # hosted-platform cloud stack: the open service never imports it.
     # NOT google_crc32c: despite the name it is a plain checksum library, and zarr's crc32c codec
     # imports it unconditionally.
     "google", "firebase_admin",

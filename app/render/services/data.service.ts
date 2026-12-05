@@ -1158,6 +1158,19 @@ export const getMaskOptions = async (filePath: string): Promise<{ success: boole
   }
 }
 
+export type SegmentationMaskResult = {
+  success: boolean;
+  data?: Uint8Array;
+  shape?: [number, number];
+  offset?: [number, number];
+  full_shape?: [number, number];
+  region_size?: [number, number];
+  tissue_class?: string;
+  error?: string;
+  /** The caller's signal fired before the mask arrived. */
+  aborted?: boolean;
+};
+
 export const loadSegmentationMask = async (
   x1: number,
   y1: number,
@@ -1167,15 +1180,9 @@ export const loadSegmentationMask = async (
   targetWidth?: number,
   targetHeight?: number,
   maskKey?: string | null,
-): Promise<{
-  success: boolean;
-  data?: Uint8Array;
-  shape?: [number, number];
-  offset?: [number, number];
-  full_shape?: [number, number];
-  tissue_class?: string;
-  error?: string;
-}> => {
+  options?: { signal?: AbortSignal },
+): Promise<SegmentationMaskResult> => {
+  const signal = options?.signal;
   try {
     if (!filePath) {
       return {
@@ -1210,6 +1217,7 @@ export const loadSegmentationMask = async (
         'Accept': 'application/octet-stream'
       },
       isReturnResponse: true,
+      signal,
     });
 
     const contentType = res.headers.get('content-type') || '';
@@ -1297,16 +1305,7 @@ export const loadSegmentationMask = async (
       }
     }
     
-    const result: {
-      success: boolean;
-      data?: Uint8Array;
-      shape?: [number, number];
-      offset?: [number, number];
-      full_shape?: [number, number];
-      region_size?: [number, number];
-      tissue_class?: string;
-      error?: string;
-    } = {
+    const result: SegmentationMaskResult = {
       success: true,
       data: dataBytes,
       shape: [shape0, shape1] as [number, number],
@@ -1324,6 +1323,10 @@ export const loadSegmentationMask = async (
 
     return result;
   } catch (error: any) {
+    // A newer viewport or mask replaced this request (MaskOverlay aborts it).
+    if (signal?.aborted) {
+      return { success: false, aborted: true, error: 'Mask request aborted' };
+    }
     return {
       success: false,
       error: error?.message || 'Unknown error loading mask'

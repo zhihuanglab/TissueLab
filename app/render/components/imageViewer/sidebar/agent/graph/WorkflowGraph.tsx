@@ -44,6 +44,7 @@ import { COMMUNITY_API_ENDPOINT } from "@/config/api.config"
 import eventBus from "@/utils/common/eventBus"
 import { formatPath } from "@/utils/common/path.utils"
 import { sanitizeFilename } from "@/utils/common/string.utils"
+import runExclusive from "@/utils/common/runExclusive"
 import { saveClassifierFileOnServer, getClassifierInheritFrom } from "@/services/classifier/storage"
 import {
   graphClassifierTasknodePersistModelName,
@@ -100,6 +101,7 @@ import {
 } from "@/utils/agent/workflow/codingPolicy"
 import { persistCodingAgentGeneratedScript } from "@/utils/agent/workflow/persistScript"
 import { runCodingAgentScriptChain } from "@/utils/agent/workflow/runScriptChain"
+import { saveCommunityClassifier } from "@/utils/agent/workflow/saveCommunityClassifier"
 import { WORKFLOW_CODING_SCRIPT_READY_EVENT } from "@/utils/agent/workflow/completionSideEffects"
 import {
   isSerializedWorkflow,
@@ -143,6 +145,7 @@ import {
   TERMINAL_SIZE,
 } from "@/utils/agent/graph/constants"
 import { workflowGraphPayloadBounds } from "@/utils/agent/graph/bboxFromShape"
+import { ensureLiveRegistry, useLiveRegistry } from "@/utils/agent/graph/liveRegistry"
 import {
   computeWorkflowContentBounds,
   computeWorkflowYScale,
@@ -393,8 +396,13 @@ const isWorkflowActiveConflictMessage = (message: string) => {
   )
 }
 
+/** Nodes the registry has no panel for (not registered, or the service is unreachable). */
+const unresolvedNodesError = (labels: string[]) =>
+  `Cannot run: no configuration for ${labels.join(", ")}. Check that the node is registered in Model Zoo and the AI service is running.`
 
 export const WorkflowGraph: React.FC = () => {
+  // Runtime-registered nodes (CellposeSAM, custom nodes) come from the live registry.
+  useLiveRegistry()
   const canvasRef = useRef<HTMLDivElement>(null)
 
   // ─── Multi-workflow state ───
@@ -629,6 +637,11 @@ export const WorkflowGraph: React.FC = () => {
   const ovrSavePathsRef = useRef<Record<string, Record<string, string>>>({})
   // One OvR Save at a time: the dialog stays open while its files are created.
   const ovrSaveBusyRef = useRef(false)
+  // Held from a run click until start_workflow answers; `isRunning` flips too late.
+  const runStartBusyRef = useRef(false)
+  // Held while Save Classifier / a classifier pick writes its .tlcls file.
+  const classifierSaveBusyRef = useRef(false)
+  const classifierPickBusyRef = useRef(false)
   const [batchDialogOpen, setBatchDialogOpen] = useState(false)
   const [isStoppingWorkflowLocal, setIsStoppingWorkflowLocal] = useState(false)
   const isStoppingWorkflow = isStoppingWorkflowLocal || batchRuntime.isStopping
@@ -1083,6 +1096,8 @@ export const WorkflowGraph: React.FC = () => {
           ovrSavePaths: pendingOvrSave,
           saveClassifierPath: eventData?.saveClassifierPath,
           updateClassifier: store.getState().workflow.updateClassifier,
+          // A mark just made may not be counted yet: keep every destination then.
+          ovrClassMarks: kind === "nuclei" && !buildCtx.afterAnnotation ? ctx.nucleiClasses : null,
         })
         const classOps =
           kind === "nuclei" ? peekNucleiClassOperations() : peekPatchClassOperations()
@@ -1217,9 +1232,14 @@ export const WorkflowGraph: React.FC = () => {
     const orderedScriptNodes = [...scriptOnlyNodes].sort((a, b) => (a.y !== b.y ? a.y - b.y : a.id.localeCompare(b.id)))
     const allRunNodes = [...orderedGraphNodes, ...orderedScriptNodes]
     const panelsToRun: WorkflowPanel[] = []
+    const unresolved: string[] = []
     for (const node of allRunNodes) {
       const panel = ensureLegacyPanel(node)
       if (panel) panelsToRun.push(panel)
+      else unresolved.push(node.label || node.modelId || node.id)
+    }
+    if (unresolved.length > 0) {
+      return { ok: false, error: unresolvedNodesError(unresolved) }
     }
     if (panelsToRun.length === 0) {
       return { ok: false, error: "Could not resolve panel configuration for model nodes." }
@@ -1248,6 +1268,7 @@ export const WorkflowGraph: React.FC = () => {
       if (files.some((file) => denyWriteToast("batch process workflow", file.path))) {
         return
       }
+      await ensureLiveRegistry()
       const plan = buildBatchRunPlan()
       if (!plan.ok) {
         toast.error(plan.error)
@@ -1281,12 +1302,14 @@ export const WorkflowGraph: React.FC = () => {
         const batchItems: Array<{ path: string; zarr_path: string; payload: Record<string, unknown> }> = []
         for (const file of files) {
           const currentZarrPath = toWorkflowZarrPath(file.path)
-          let structure: ZarrStructure
+          // A slide never opened or run has no store yet. Like a single run, it
+          // still goes to the server, which creates the store; a file that
+          // cannot be read fails there and is recorded as failed, not dropped.
+          let structure: ZarrStructure | undefined
           try {
             structure = await getZarrStructure(currentZarrPath, "/", true, 2)
           } catch {
-            // Omit unreadable / missing zarr from the runnable set
-            continue
+            structure = undefined
           }
           const ctx: BuildWorkflowPayloadContext = {
             currentPath: file.path,
@@ -1311,12 +1334,6 @@ export const WorkflowGraph: React.FC = () => {
             payload.task_dependencies = fileTaskDeps
           }
           batchItems.push({ path: file.path, zarr_path: currentZarrPath, payload })
-        }
-
-        if (batchItems.length === 0) {
-          setIsBatchPreparing(false)
-          toast.info("No runnable files (missing zarr).")
-          return
         }
 
         dispatch(resetWorkflowStatus())
@@ -1360,7 +1377,7 @@ export const WorkflowGraph: React.FC = () => {
     ]
   )
 
-  const runWorkflow = useCallback(async () => {
+  const runWorkflowUnguarded = useCallback(async () => {
     if (isRunning || isWorkflowRuntimeActive(workflowStatus)) return
     if (!assertWritable("run workflow")) {
       return
@@ -1429,10 +1446,21 @@ export const WorkflowGraph: React.FC = () => {
     const orderedScriptNodes = [...scriptOnlyNodes].sort((a, b) => (a.y !== b.y ? a.y - b.y : a.id.localeCompare(b.id)))
     const allRunNodes = [...orderedGraphNodes, ...orderedScriptNodes]
 
+    // A node registered at runtime (CellposeSAM, a custom node) is only known
+    // once the live registry is in; without it the node has no panel.
+    await ensureLiveRegistry()
     const panelsToRun: WorkflowPanel[] = []
+    const unresolved: string[] = []
     for (const node of allRunNodes) {
       const p = ensureLegacyPanel(node)
       if (p) panelsToRun.push(p)
+      else unresolved.push(node.label || node.modelId || node.id)
+    }
+    if (unresolved.length > 0) {
+      // Dropping the node would still leave it in task_dependencies (built from
+      // the graph), and the server rejects that payload.
+      toast.error(unresolvedNodesError(unresolved))
+      return
     }
     if (panelsToRun.length === 0) {
       toast.error("Could not resolve panel configuration for model nodes.")
@@ -1526,6 +1554,10 @@ export const WorkflowGraph: React.FC = () => {
     dispatch,
     startWorkflowAllowingForceOverride,
   ])
+  const runWorkflow = useCallback(
+    () => runExclusive(runStartBusyRef, runWorkflowUnguarded),
+    [runWorkflowUnguarded]
+  )
 
   // Open the model-config pane and focus the Active Learning tab for the given node
   const openActiveLearning = useCallback(
@@ -1547,7 +1579,7 @@ export const WorkflowGraph: React.FC = () => {
    * through startClassificationUpdate), only the selected node is sent, and a
    * missing prerequisite is reported instead of run.
    */
-  const startSingleNodeWorkflow = useCallback(
+  const startSingleNodeWorkflowUnguarded = useCallback(
     async (nodeId: string, opts: { includeAllSubstages?: boolean } = {}) => {
       if (isRunning || isWorkflowRuntimeActive(workflowStatus)) return
       if (!assertWritable("run workflow")) {
@@ -1658,6 +1690,11 @@ export const WorkflowGraph: React.FC = () => {
       startWorkflowAllowingForceOverride,
       setRuntimeRunningId,
     ]
+  )
+  const startSingleNodeWorkflow = useCallback(
+    (nodeId: string, opts: { includeAllSubstages?: boolean } = {}) =>
+      runExclusive(runStartBusyRef, () => startSingleNodeWorkflowUnguarded(nodeId, opts)),
+    [startSingleNodeWorkflowUnguarded]
   )
 
   /**
@@ -2491,7 +2528,17 @@ export const WorkflowGraph: React.FC = () => {
   // community classifiers — drives a modal overlay that blocks Run/etc.
   // until every classifier file is on disk.
   const [workflowHydration, setWorkflowHydration] = useState<{ done: number; total: number } | null>(null)
-  const [classifierSaveOpen, setClassifierSaveOpen] = useState(false)
+  const [classifierSaveOpen, setClassifierSaveOpenState] = useState(false)
+  // Synchronous mirror of `classifierSaveOpen`. A Save that closes the dialog
+  // after an await is a non-urgent update, so React can still be showing the
+  // dialog as open when a double-click's second click lands; the ref is already
+  // false by then.
+  const classifierSaveOpenRef = useRef(false)
+  const setClassifierSaveOpen = useCallback((next: React.SetStateAction<boolean>) => {
+    const open = typeof next === "function" ? next(classifierSaveOpenRef.current) : next
+    classifierSaveOpenRef.current = open
+    setClassifierSaveOpenState(open)
+  }, [])
   const [classifierSaveForm, setClassifierSaveForm] = useState({
     name: "",
     description: "",
@@ -2787,7 +2834,7 @@ export const WorkflowGraph: React.FC = () => {
       })
       setClassifierSaveOpen(true)
     },
-    [activeWf.nodes, activeWf.name, currentPath, selectedFolder, ensureLegacyPanel, userInfo?.user_id, userInfo?.email, nucleiClasses, reduxPatchClassificationData]
+    [activeWf.nodes, activeWf.name, currentPath, selectedFolder, ensureLegacyPanel, userInfo?.user_id, userInfo?.email, nucleiClasses, reduxPatchClassificationData, setClassifierSaveOpen]
   )
 
   // Read the saved .tlcls bytes, re-upload to ctrl service `classifiers/`,
@@ -3193,144 +3240,143 @@ export const WorkflowGraph: React.FC = () => {
   const ensureLegacyPanelRef = useRef(ensureLegacyPanel)
   ensureLegacyPanelRef.current = ensureLegacyPanel
 
-  const submitOvrSave = useCallback(async () => {
+  const submitOvrSaveUnguarded = useCallback(async () => {
     const s = ovrSave
-    if (!s || s.rows.length === 0 || ovrSaveBusyRef.current) return
+    if (!s || s.rows.length === 0) return
     const node = activeWf.nodes.find((n) => n.id === s.nodeId)
     if (!node || !ensureLegacyPanel(node)) return
-    ovrSaveBusyRef.current = true
-    try {
-      let folder = (selectedFolder ?? "").trim()
-      if (!folder && currentPath) {
-        const norm = formatPath(currentPath)
-        const sep = norm.includes("\\") ? "\\" : "/"
-        const idx = norm.lastIndexOf(sep)
-        folder = idx > 0 ? norm.slice(0, idx) : norm
-      }
-      if (!folder) {
-        toast.error("Choose a folder in the sidebar to save into, or open a slide first.")
-        return
-      }
-      const sep = folder.includes("\\") ? "\\" : "/"
-      const savePaths: Record<string, string> = {}
-      const toPublish: Array<{ path: string; fileName: string; name: string }> = []
-      // Names this Save already took: the server reuses an empty file, so two
-      // rows with one name would both get the file the first row just created.
-      const taken = new Set<string>()
-      for (const r of s.rows) {
-        const stem =
-          sanitizeFilename((r.saveName || r.className).replace(/\.tlcls$/i, "")).slice(0, 120) ||
-          sanitizeFilename(r.className) || "class"
-        let fileName = `${stem}.tlcls`
-        for (let k = 1; taken.has(fileName.toLowerCase()); k++) fileName = `${stem}_${k}.tlcls`
-        let full = `${folder.replace(/[/\\]+$/, "")}${sep}${fileName}`
-        // Create each file empty first, as the multiclass Save does: on a name
-        // collision the backend auto-suffixes and returns what it wrote. The file is
-        // also attached as the class's classifier below, so an existing file kept
-        // under that name would have its old rows merged into the new classifier.
-        try {
-          const saveResp = await saveClassifierFileOnServer({
-            path: normalizePathForSegClassifierApi(full),
-            fail_if_exists: true,
-          })
-          const serverName = (saveResp?.path || "").split(/[/\\]/).pop()
-          if (serverName && serverName !== fileName) {
-            fileName = serverName
-            full = `${folder.replace(/[/\\]+$/, "")}${sep}${serverName}`
-          }
-        } catch (e) {
-          const msg = e instanceof ApiError ? e.message : e instanceof Error ? e.message : String(e)
-          toast.error(`Save failed for ${r.className}: ${msg}`)
-          return
-        }
-        if (taken.has(fileName.toLowerCase())) {
-          toast.error(`Save failed for ${r.className}: ${fileName} is already used by another class in this save.`)
-          return
-        }
-        taken.add(fileName.toLowerCase())
-        savePaths[r.className] = full
-        if (r.publish) toPublish.push({ path: full, fileName, name: r.className })
-      }
-
-      // The panel as it is now, not as it was before the creates.
-      const panel = ensureLegacyPanelRef.current(node)
-      if (!panel) return
-      // Scope the run to exactly these classes: an explicit save_classifier_paths in
-      // panel.content (the panels prefer it over deriving one path per class).
-      let nextContent = upsertContentStringValue(panel.content, "classifier_mode", "one-vs-rest")
-      nextContent = upsertContentStringValue(nextContent, "save_classifier_paths", JSON.stringify(savePaths))
-      // The saved files become the classes' classifiers, as multiclass Save-as sets
-      // classifier_path to the new file: a later Update refines them (the tasknode
-      // merges only an attached classifier's rows), and removing one clears both.
-      {
-        let attached: Record<string, string> = {}
-        const raw = panel.content.find((it) => it.key === "classifier_paths")?.value
-        if (typeof raw === "string" && raw) {
-          try { attached = JSON.parse(raw) } catch { attached = {} }
-        }
-        nextContent = upsertContentStringValue(nextContent, "classifier_paths", JSON.stringify({ ...attached, ...savePaths }))
-      }
-      // save_classifier_path stays the multiclass destination: one class's binary
-      // there would be overwritten by a multiclass Update after a mode switch.
-      // Stash for race-free injection at run time (panelStates can be clobbered
-      // by a ClassificationPanel content-sync effect before the trigger fires).
-      ovrSavePathsRef.current[s.nodeId] = savePaths
-      handleLegacyPanelChange(panel.id, { ...panel, content: nextContent })
-      dispatch(setUpdateClassifier(true))
-      if (s.isPatch) dispatch(setUpdatePatchAfterEveryAnnotation(true))
-      else dispatch(setUpdateAfterEveryAnnotation(true))
-
-      setOvrSave(null)
-      const updateEvent = s.isPatch ? "trigger-patch-update" : "trigger-nuclei-update"
-      const updateZarrPath = formatPath(currentPath ?? "")
-      // Paths already in ovrSavePathsRef — emit sync; handler injects them into the payload.
-      const kickOffTraining = () =>
-        eventBus.emit(updateEvent, { zarrPath: updateZarrPath, source: "ovr-classifier-save" })
-
-      const nTrain = s.rows.length
-      if (toPublish.length === 0) {
-        toast.success(`Training ${nTrain} classifier${nTrain > 1 ? "s" : ""}…`)
-        kickOffTraining()
-        return
-      }
-      const meta = node.modelId ? registryNodes[node.modelId] : undefined
-      const pubToast = toast.loading(
-        `Training ${nTrain} classifier${nTrain > 1 ? "s" : ""} — will publish ${toPublish.length} when done…`
-      )
-      // Waiter must be registered before the run starts or a fast finish is missed.
-      const finishedPromise = waitForWorkflowCompleteSignal()
-      kickOffTraining()
-      void (async () => {
-        try {
-          const finished = await finishedPromise
-          if (!finished.success) {
-            toast.error("Training failed — nothing was published.", { id: pubToast })
-            return
-          }
-          toast.dismiss(pubToast)
-          for (const p of toPublish) {
-            const info: PublishInfo = {
-              destFull: p.path,
-              destFileName: p.fileName,
-              name: p.name,
-              description: "",
-              author: "",
-              tags: [],
-              modelId: node.modelId || "",
-              factory: meta?.factory,
-            }
-            await publishClassifierToCommunity(info, makeDialogReporter())
-          }
-        } catch {
-          toast.error("Stopped waiting for training — re-run an update to publish.", { id: pubToast })
-        }
-      })()
-    } finally {
-      ovrSaveBusyRef.current = false
+    let folder = (selectedFolder ?? "").trim()
+    if (!folder && currentPath) {
+      const norm = formatPath(currentPath)
+      const sep = norm.includes("\\") ? "\\" : "/"
+      const idx = norm.lastIndexOf(sep)
+      folder = idx > 0 ? norm.slice(0, idx) : norm
     }
-  }, [ovrSave, activeWf.nodes, ensureLegacyPanel, selectedFolder, currentPath, handleLegacyPanelChange, dispatch, waitForWorkflowCompleteSignal, publishClassifierToCommunity])
+    if (!folder) {
+      toast.error("Choose a folder in the sidebar to save into, or open a slide first.")
+      return
+    }
+    const sep = folder.includes("\\") ? "\\" : "/"
+    const savePaths: Record<string, string> = {}
+    const toPublish: Array<{ path: string; fileName: string; name: string }> = []
+    // Names this Save already took: the server reuses an empty file, so two
+    // rows with one name would both get the file the first row just created.
+    const taken = new Set<string>()
+    for (const r of s.rows) {
+      const stem =
+        sanitizeFilename((r.saveName || r.className).replace(/\.tlcls$/i, "")).slice(0, 120) ||
+        sanitizeFilename(r.className) || "class"
+      let fileName = `${stem}.tlcls`
+      for (let k = 1; taken.has(fileName.toLowerCase()); k++) fileName = `${stem}_${k}.tlcls`
+      let full = `${folder.replace(/[/\\]+$/, "")}${sep}${fileName}`
+      // Create each file empty first, as the multiclass Save does: on a name
+      // collision the backend auto-suffixes and returns what it wrote. The file is
+      // also attached as the class's classifier below, so an existing file kept
+      // under that name would have its old rows merged into the new classifier.
+      try {
+        const saveResp = await saveClassifierFileOnServer({
+          path: normalizePathForSegClassifierApi(full),
+          fail_if_exists: true,
+        })
+        const serverName = (saveResp?.path || "").split(/[/\\]/).pop()
+        if (serverName && serverName !== fileName) {
+          fileName = serverName
+          full = `${folder.replace(/[/\\]+$/, "")}${sep}${serverName}`
+        }
+      } catch (e) {
+        const msg = e instanceof ApiError ? e.message : e instanceof Error ? e.message : String(e)
+        toast.error(`Save failed for ${r.className}: ${msg}`)
+        return
+      }
+      if (taken.has(fileName.toLowerCase())) {
+        toast.error(`Save failed for ${r.className}: ${fileName} is already used by another class in this save.`)
+        return
+      }
+      taken.add(fileName.toLowerCase())
+      savePaths[r.className] = full
+      if (r.publish) toPublish.push({ path: full, fileName, name: r.className })
+    }
 
-  const submitClassifierSave = useCallback(async () => {
+    // The panel as it is now, not as it was before the creates.
+    const panel = ensureLegacyPanelRef.current(node)
+    if (!panel) return
+    // Scope the run to exactly these classes: an explicit save_classifier_paths in
+    // panel.content (the panels prefer it over deriving one path per class).
+    let nextContent = upsertContentStringValue(panel.content, "classifier_mode", "one-vs-rest")
+    nextContent = upsertContentStringValue(nextContent, "save_classifier_paths", JSON.stringify(savePaths))
+    // The saved files become the classes' classifiers, as multiclass Save-as sets
+    // classifier_path to the new file: a later Update refines them (the tasknode
+    // merges only an attached classifier's rows), and removing one clears both.
+    {
+      let attached: Record<string, string> = {}
+      const raw = panel.content.find((it) => it.key === "classifier_paths")?.value
+      if (typeof raw === "string" && raw) {
+        try { attached = JSON.parse(raw) } catch { attached = {} }
+      }
+      nextContent = upsertContentStringValue(nextContent, "classifier_paths", JSON.stringify({ ...attached, ...savePaths }))
+    }
+    // save_classifier_path stays the multiclass destination: one class's binary
+    // there would be overwritten by a multiclass Update after a mode switch.
+    // Stash for race-free injection at run time (panelStates can be clobbered
+    // by a ClassificationPanel content-sync effect before the trigger fires).
+    ovrSavePathsRef.current[s.nodeId] = savePaths
+    handleLegacyPanelChange(panel.id, { ...panel, content: nextContent })
+    dispatch(setUpdateClassifier(true))
+    if (s.isPatch) dispatch(setUpdatePatchAfterEveryAnnotation(true))
+    else dispatch(setUpdateAfterEveryAnnotation(true))
+
+    setOvrSave(null)
+    const updateEvent = s.isPatch ? "trigger-patch-update" : "trigger-nuclei-update"
+    const updateZarrPath = formatPath(currentPath ?? "")
+    // Paths already in ovrSavePathsRef — emit sync; handler injects them into the payload.
+    const kickOffTraining = () =>
+      eventBus.emit(updateEvent, { zarrPath: updateZarrPath, source: "ovr-classifier-save" })
+
+    const nTrain = s.rows.length
+    if (toPublish.length === 0) {
+      toast.success(`Training ${nTrain} classifier${nTrain > 1 ? "s" : ""}…`)
+      kickOffTraining()
+      return
+    }
+    const meta = node.modelId ? registryNodes[node.modelId] : undefined
+    const pubToast = toast.loading(
+      `Training ${nTrain} classifier${nTrain > 1 ? "s" : ""} — will publish ${toPublish.length} when done…`
+    )
+    // Waiter must be registered before the run starts or a fast finish is missed.
+    const finishedPromise = waitForWorkflowCompleteSignal()
+    kickOffTraining()
+    void (async () => {
+      try {
+        const finished = await finishedPromise
+        if (!finished.success) {
+          toast.error("Training failed — nothing was published.", { id: pubToast })
+          return
+        }
+        toast.dismiss(pubToast)
+        for (const p of toPublish) {
+          const info: PublishInfo = {
+            destFull: p.path,
+            destFileName: p.fileName,
+            name: p.name,
+            description: "",
+            author: "",
+            tags: [],
+            modelId: node.modelId || "",
+            factory: meta?.factory,
+          }
+          await publishClassifierToCommunity(info, makeDialogReporter())
+        }
+      } catch {
+        toast.error("Stopped waiting for training — re-run an update to publish.", { id: pubToast })
+      }
+    })()
+  }, [ovrSave, activeWf.nodes, ensureLegacyPanel, selectedFolder, currentPath, handleLegacyPanelChange, dispatch, waitForWorkflowCompleteSignal, publishClassifierToCommunity])
+  const submitOvrSave = useCallback(
+    () => runExclusive(ovrSaveBusyRef, submitOvrSaveUnguarded),
+    [submitOvrSaveUnguarded]
+  )
+
+  const submitClassifierSaveUnguarded = useCallback(async () => {
     const name = classifierSaveForm.name.trim()
     if (!name) {
       toast.error("Please enter a classifier name (Name).")
@@ -3392,7 +3438,9 @@ export const WorkflowGraph: React.FC = () => {
       recordLocal(destFull)
       setClassifierSaveOpen(false)
       if (classifierSaveForm.publish) {
-        await publishClassifierToCommunity(buildPublishInfo(destFull, destFileName), makeDialogReporter())
+        // Not awaited: the dialog is already closed, so the Save lock is released
+        // and another classifier can be saved while this one uploads.
+        void publishClassifierToCommunity(buildPublishInfo(destFull, destFileName), makeDialogReporter())
       } else {
         toast.success(`Saved "${name}".`)
       }
@@ -3437,9 +3485,16 @@ export const WorkflowGraph: React.FC = () => {
         }
       })()
     }
-  }, [classifierSaveForm, classifierContextNodeId, activeWf.nodes, saveClassifierFile, waitForWorkflowCompleteSignal, publishClassifierToCommunity])
+  }, [classifierSaveForm, classifierContextNodeId, activeWf.nodes, saveClassifierFile, waitForWorkflowCompleteSignal, publishClassifierToCommunity, setClassifierSaveOpen])
+  const submitClassifierSave = useCallback(
+    // The lock only covers the save itself. Once a save has closed the dialog,
+    // its Save button is still clickable through the close animation, so a
+    // double-click's second click would save (and publish) again; drop it.
+    () => (classifierSaveOpenRef.current ? runExclusive(classifierSaveBusyRef, submitClassifierSaveUnguarded) : Promise.resolve()),
+    [submitClassifierSaveUnguarded]
+  )
 
-  const loadClassifierIntoNode = useCallback(
+  const loadClassifierIntoNodeUnguarded = useCallback(
     async (classifier: {
       name: string
       source: ClassifierSource
@@ -3515,30 +3570,21 @@ export const WorkflowGraph: React.FC = () => {
         } else {
         try {
           setClassifierDownload({ id: communityId, pct: -1 })
-          const { bytes, fileName: cloudFileName } = await classifiersService.downloadClassifier(communityId, (received, total) => {
-            setClassifierDownload({
-              id: communityId,
-              pct: total > 0 ? Math.min(100, Math.round((received / total) * 100)) : -1,
-            })
+          // Mirror the cloud filename locally (else `<communityId>.tlcls`).
+          // Never overwrites a same-named file, which may have been trained
+          // into: the same bytes are reused, else the service saves
+          // "name(N)". The path it returns is the file to use.
+          selectedClassifierPath = await saveCommunityClassifier({
+            id: communityId,
+            folder,
+            isWebMode,
+            onProgress: (received, total) => {
+              setClassifierDownload({
+                id: communityId,
+                pct: total > 0 ? Math.min(100, Math.round((received / total) * 100)) : -1,
+              })
+            },
           })
-          // Mirror the cloud filename locally — that's the UUID the server
-          // stores under, so the local copy matches and any later download
-          // of the same classifier won't end up under a divergent name.
-          // Fall back to `<communityId>.tlcls` if the server didn't surface
-          // file_name (legacy download-link response).
-          const fileName = cloudFileName
-            || (communityId.toLowerCase().endsWith(".tlcls") ? communityId : `${communityId}.tlcls`)
-          const destFull = `${folder.replace(/[/\\]+$/, "")}${sep}${fileName}`
-          // Electron paths are absolute and must stay absolute. Only web paths are
-          // storage-relative (normalizePathForSegClassifierApi strips the leading /).
-          const apiPath = isWebMode ? normalizePathForSegClassifierApi(destFull) : destFull.replace(/\\/g, "/")
-          let binary = ""
-          for (let i = 0; i < bytes.length; i += 0x8000) {
-            binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
-          }
-          await saveClassifierFileOnServer(
-            { path: apiPath, content_base64: btoa(binary) })
-          selectedClassifierPath = destFull
           // The file now exists on disk — ask the file browser to re-list so
           // the imported classifier appears under "Current folder".
           if (typeof window !== "undefined") {
@@ -3667,6 +3713,11 @@ export const WorkflowGraph: React.FC = () => {
     },
     [activeWf, classifierContextNodeId, classifierLoadTargetClass, setNodes, currentPath, selectedFolder, isWebMode, dispatch]
   )
+  const loadClassifierIntoNode = useCallback(
+    (classifier: Parameters<typeof loadClassifierIntoNodeUnguarded>[0]) =>
+      runExclusive(classifierPickBusyRef, () => loadClassifierIntoNodeUnguarded(classifier)),
+    [loadClassifierIntoNodeUnguarded]
+  )
 
   /**
    * Scan imported panelStates for `community:<id>` classifier refs, download
@@ -3705,7 +3756,6 @@ export const WorkflowGraph: React.FC = () => {
         )
         return wf
       }
-      const sep = folder.includes("\\") ? "\\" : "/"
 
       const refPathToLocalPath = new Map<string, string>()
       const toastId = toast.loading(`Importing ${refPathToId.size} community classifier(s)…`)
@@ -3717,24 +3767,11 @@ export const WorkflowGraph: React.FC = () => {
         toast.loading(`Importing classifier ${done}/${refPathToId.size}…`, { id: toastId })
         setWorkflowHydration({ done, total: refPathToId.size })
         try {
-          const { bytes, fileName: cloudFileName } = await classifiersService.downloadClassifier(communityId)
-          // Mirror the cloud filename locally — the server stores under the
-          // UUID-based fileName, so the local copy uses the same name and
-          // any subsequent re-download lands at the same path. Legacy
-          // download-link responses without file_name fall back to
-          // `<communityId>.tlcls` to match the old convention.
-          const fileName = cloudFileName
-            || (communityId.toLowerCase().endsWith(".tlcls") ? communityId : `${communityId}.tlcls`)
-          const destFull = `${folder.replace(/[/\\]+$/, "")}${sep}${fileName}`
-          const apiPath = isWebMode
-            ? normalizePathForSegClassifierApi(destFull)
-            : destFull.replace(/\\/g, "/")
-          let binary = ""
-          for (let i = 0; i < bytes.length; i += 0x8000) {
-            binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
-          }
-          await saveClassifierFileOnServer(
-            { path: apiPath, content_base64: btoa(binary) })
+          // Mirror the cloud filename locally (else `<communityId>.tlcls`).
+          // Never overwrites a same-named file, which may have been trained
+          // into: the same bytes are reused, else the service saves
+          // "name(N)". The path it returns is the file to use.
+          const destFull = await saveCommunityClassifier({ id: communityId, folder, isWebMode })
           refPathToLocalPath.set(refPath, destFull)
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e)
@@ -5114,6 +5151,8 @@ export const WorkflowGraph: React.FC = () => {
         onExpand={() => setGraphExpanded(true)}
         runningId={runningId}
         progressById={runtimeNodeProgressById}
+        subStagesById={runtimeNodeSubStagesById}
+        completedIds={completedIds}
       />
 
       {/* Expanded: full editable graph in a popup, laid out horizontally. */}

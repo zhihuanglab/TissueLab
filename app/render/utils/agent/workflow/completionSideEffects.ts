@@ -89,6 +89,27 @@ export function needsSelfServiceReload(opts: {
   return workflowZarrPathsMatch(payload.outputPath, viewerPath);
 }
 
+/**
+ * What a direct run says when it succeeds. Failures already raise a toast; a
+ * success used to end with nothing but ticks on the step list, and nothing
+ * said where the results went or how to look at them.
+ */
+export function workflowFinishedNotice(getState: () => RootState): { title: string; description?: string } {
+  const wf = getState().workflow;
+  const outputPath = wf.runningWorkflowZarrPath || wf.outputPath || "";
+  const activePath = selectActiveSlidePath(getState()) ?? "";
+  if (outputPath && activePath && workflowZarrPathsMatch(outputPath, activePath)) {
+    return {
+      title: "Workflow finished",
+      description: "Results were saved to this slide. Turn on Cell Overlay or Patch Overlay in the viewer toolbar to see them.",
+    };
+  }
+  const name = stripZarrSuffix(outputPath).split(/[\\/]/).pop() || "";
+  return name
+    ? { title: "Workflow finished", description: `Results were saved to ${name}. Open it in the viewer to see them.` }
+    : { title: "Workflow finished" };
+}
+
 let completionLock = false;
 
 /**

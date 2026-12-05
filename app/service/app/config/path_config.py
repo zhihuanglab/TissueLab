@@ -63,6 +63,9 @@ def _looks_absolute(path: str) -> bool:
     return len(p) >= 3 and p[1] == ':' and p[0].isalpha() and p[2] == '/'
 
 
+_DEVICE_PREFIXES = ('//?/', '//./')  # Windows: the same file, unnormalized
+
+
 def _same_or_under(path: str, root: str) -> bool:
     """True when *path* is *root* or a descendant. Slash-normalized; case-insensitive on Windows.
 
@@ -143,6 +146,22 @@ def is_public_read_only_path(path: str) -> bool:
     for public_path in PUBLIC_READ_ONLY_PATHS:
         if _same_or_under(posix, public_path) or _same_or_under(normalized, public_path.strip('/')):
             return True
+
+    if os.name == 'nt':
+        # One folder has many spellings there (case, "samples.", 8.3 short
+        # names, no drive, a junction): also check where the path lands. Not
+        # for users' trees: their links into samples are their own.
+        from app.utils import resolve_path
+
+        landed = resolve_path(path)
+        if _posix_slashes(landed).startswith(_DEVICE_PREFIXES):
+            landed = landed[4:]
+        if not normalize_storage_rel(landed).lower().startswith('users/'):
+            real = os.path.realpath(landed)
+            for root in filter(None, PUBLIC_READ_ONLY_PATHS):
+                root = root if _looks_absolute(root) else _abs_under_storage(root)
+                if _same_or_under(real, os.path.realpath(root)):
+                    return True
 
     return False
 

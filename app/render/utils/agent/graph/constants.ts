@@ -198,28 +198,45 @@ export const PROGRESS_BAR_H = 18
 export const START_NODE_ID = "__start__"
 export const END_NODE_ID = "__end__"
 
-export const registryNodes = modelRegistryFallback.nodes as Record<
-  string,
-  {
-    displayName?: string
-    icon?: string
-    factory?: string
-    panel?: Array<{
-      key: string
-      type: string
-      value?: unknown
-      label?: string
-      placeholder?: string
-      readOnly?: boolean
-    }>
-  }
->
-export const registryCategoryNames = modelRegistryFallback.category_display_names as Record<string, string>
+export type RegistryNodeMeta = {
+  displayName?: string
+  description?: string
+  icon?: string
+  factory?: string
+  panel?: Array<{
+    key: string
+    type: string
+    value?: unknown
+    label?: string
+    placeholder?: string
+    readOnly?: boolean
+  }>
+}
+
+type RegistrySnapshot = {
+  nodes?: Record<string, RegistryNodeMeta>
+  category_map?: Record<string, string[]>
+  category_display_names?: Record<string, string>
+}
+
+/**
+ * The model registry as the frontend sees it. Seeded from the bundled snapshot
+ * (modelRegistryFallback.json) for the first render, then overlaid in place with
+ * the service's live registry (`applyRegistrySnapshot`), which wins for every node
+ * it lists. Every importer holds these same objects, so a node registered at
+ * runtime (e.g. CellposeSAM, a custom node) is known everywhere once it is in.
+ */
+export const registryNodes: Record<string, RegistryNodeMeta> = {
+  ...(modelRegistryFallback.nodes as Record<string, RegistryNodeMeta>),
+}
+export const registryCategoryNames: Record<string, string> = {
+  ...(modelRegistryFallback.category_display_names as Record<string, string>),
+}
 
 /** Same node names as backend `node_status` / `stage_progress`; values are grouped per registry category (not factory strings). */
-export const registryCategoryMap = (
-  modelRegistryFallback as { category_map?: Record<string, string[]> }
-).category_map ?? {}
+export const registryCategoryMap: Record<string, string[]> = {
+  ...((modelRegistryFallback as { category_map?: Record<string, string[]> }).category_map ?? {}),
+}
 
 /** True for ANY cell-segmentation node (registry factory "NucleiSeg") — StarDist,
  *  InstanSeg, CellCast, Cytoformer, and any future one. Seg-node UI/logic keys off the
@@ -239,18 +256,95 @@ export const isTissueClassifyModelId = (modelId?: string | null): boolean =>
   registryNodes[modelId]?.factory === "TissueClassify" &&
   !!MODEL_SUBSTAGES[modelId]
 
-// Every cell-segmentation node shares the same two-bar substage pipeline
-// (segmentation + embedding). Register it from the registry by factory so a new seg
-// model (e.g. Cytoformer) shows the identical bars without editing MODEL_SUBSTAGES.
-for (const [id, meta] of Object.entries(registryNodes)) {
-  if (meta?.factory === "NucleiSeg" && !MODEL_SUBSTAGES[id]) {
-    MODEL_SUBSTAGES[id] = CELL_SEG_PIPELINE_SUBSTAGES
-    RUNTIME_SUBSTAGE_FROM_TEMPLATE_IDS.add(id)
+const derivedSubstages = new Set<string>()
+
+/** Substage bars and active learning, computed from the registry. */
+function deriveFromRegistry() {
+  for (const id of derivedSubstages) {
+    delete MODEL_SUBSTAGES[id]
+    RUNTIME_SUBSTAGE_FROM_TEMPLATE_IDS.delete(id)
   }
-  if (isNucleiClassifyModelId(id) || isTissueClassifyModelId(id)) {
-    ACTIVE_LEARNING_MODEL_IDS.add(id)
+  derivedSubstages.clear()
+  for (const [id, meta] of Object.entries(registryNodes)) {
+    // Every cell-segmentation node shares the same two-bar substage pipeline
+    // (segmentation + embedding): a new seg model shows the identical bars
+    // without editing MODEL_SUBSTAGES.
+    if (meta?.factory === "NucleiSeg" && !MODEL_SUBSTAGES[id]) {
+      MODEL_SUBSTAGES[id] = CELL_SEG_PIPELINE_SUBSTAGES
+      RUNTIME_SUBSTAGE_FROM_TEMPLATE_IDS.add(id)
+      derivedSubstages.add(id)
+    }
+    if (isNucleiClassifyModelId(id) || isTissueClassifyModelId(id)) {
+      ACTIVE_LEARNING_MODEL_IDS.add(id)
+    }
   }
 }
+
+const registryListeners = new Set<() => void>()
+let registryVersion = 0
+
+/** Bumped on every applied snapshot (for `useSyncExternalStore`). */
+export const getRegistryVersion = () => registryVersion
+export const subscribeRegistry = (listener: () => void) => {
+  registryListeners.add(listener)
+  return () => {
+    registryListeners.delete(listener)
+  }
+}
+
+const bundledNodes = modelRegistryFallback.nodes as Record<string, RegistryNodeMeta>
+const bundledCategoryMap = (modelRegistryFallback as { category_map?: Record<string, string[]> }).category_map ?? {}
+const bundledCategoryNames = modelRegistryFallback.category_display_names as Record<string, string>
+
+const replaceContents = <T,>(target: Record<string, T>, next: Record<string, T>) => {
+  for (const key of Object.keys(target)) delete target[key]
+  Object.assign(target, next)
+}
+
+type PanelField = NonNullable<RegistryNodeMeta["panel"]>[number] & { options?: unknown; ask?: unknown }
+
+/** The live entry, with the select `options` / agent `ask` of its fields taken
+ *  from the bundled entry where the server's has none. */
+function overlayNode(live: RegistryNodeMeta, bundled: RegistryNodeMeta | undefined): RegistryNodeMeta {
+  if (!bundled?.panel || !Array.isArray(live.panel)) return bundled ? { ...bundled, ...live } : live
+  const bundledFields = new Map((bundled.panel as PanelField[]).map((f) => [f.key, f]))
+  const panel = (live.panel as PanelField[]).map((field) => {
+    const known = bundledFields.get(field.key)
+    if (!known) return field
+    return {
+      ...field,
+      ...(field.options === undefined && known.options !== undefined ? { options: known.options } : {}),
+      ...(field.ask === undefined && known.ask !== undefined ? { ask: known.ask } : {}),
+    }
+  })
+  return { ...bundled, ...live, panel }
+}
+
+/** Apply the service's registry (list_nodes_extended payload). Nodes and
+ *  categories it lists win; the bundled snapshot keeps the ones it does not list.
+ *  A payload without nodes (error envelope, offline stub) is ignored. */
+export function applyRegistrySnapshot(snapshot: RegistrySnapshot | null | undefined): boolean {
+  const nodes = snapshot?.nodes
+  if (!nodes || typeof nodes !== "object" || Object.keys(nodes).length === 0) return false
+  const merged: Record<string, RegistryNodeMeta> = { ...bundledNodes }
+  for (const [id, meta] of Object.entries(nodes)) {
+    if (meta && typeof meta === "object") merged[id] = overlayNode(meta, bundledNodes[id])
+  }
+  replaceContents(registryNodes, merged)
+  const categories = snapshot.category_map && typeof snapshot.category_map === "object" ? snapshot.category_map : {}
+  replaceContents(registryCategoryMap, { ...bundledCategoryMap, ...categories })
+  const names =
+    snapshot.category_display_names && typeof snapshot.category_display_names === "object"
+      ? snapshot.category_display_names
+      : {}
+  replaceContents(registryCategoryNames, { ...bundledCategoryNames, ...names })
+  deriveFromRegistry()
+  registryVersion += 1
+  for (const listener of Array.from(registryListeners)) listener()
+  return true
+}
+
+deriveFromRegistry()
 
 // Community classifiers shown in the Load Classifier dialog while offline.
 export const COMMUNITY_CLASSIFIERS_FALLBACK: CommunityClassifierOption[] = [

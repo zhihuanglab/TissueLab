@@ -6,6 +6,7 @@ import json
 import logging
 import asyncio
 import os
+import re
 import base64
 import shutil
 
@@ -53,6 +54,8 @@ from app.services.seg import (
     SegmentationHandler,
 )
 from app.utils import resolve_path
+from app.utils.classifier_file import read_booster_attributes
+from app.utils.workflow.ovr_classifiers import head_num_classes
 from app.utils.common.request import get_instance_id
 from app.services.seg_registry import (
     get_annotation_handler,
@@ -1703,6 +1706,52 @@ def load_classifier_file(
     )
 
 
+def _mtime_or_none(path: str) -> Optional[float]:
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return None
+
+
+# Ctrl stamps the time into each community download, in an attribute stored
+# with its length: both change from one download to the next.
+_DOWNLOAD_TIME = re.compile(
+    rb'(inherit_from)[\s\S]{8,10}?(\{"community_id": "[^"\\]*", "downloaded_at": )[0-9.eE+-]+\}'
+)
+
+
+def _without_download_time(data: bytes) -> bytes:
+    return _DOWNLOAD_TIME.sub(rb"\1\2}", data, count=1)
+
+
+def _find_identical_classifier(dest_raw: str, dest_abs: str, data: bytes) -> Optional[Tuple[str, str]]:
+    """The (path, absolute path) of a file at dest or one of its "name(N)"
+    siblings that already holds `data` (download time aside), else None. Lets
+    the same classifier be picked again without writing another copy. Only a
+    file of about the same size is read."""
+    if not data:
+        return None
+    wanted = _without_download_time(data)
+    base_abs, ext = os.path.splitext(dest_abs)
+    candidates = [dest_abs] + [f"{base_abs}({n}){ext}" for n in range(1, 101)]
+    for cand in candidates:
+        try:
+            if not os.path.isfile(cand):
+                # A deleted name(1) leaves a gap; a copy may still sit at name(2).
+                continue
+            if abs(os.path.getsize(cand) - len(data)) > 32:
+                continue
+            with open(cand, "rb") as f:
+                if _without_download_time(f.read()) != wanted:
+                    continue
+        except OSError:
+            continue
+        parent = os.path.dirname(dest_raw)
+        name = os.path.basename(cand)
+        return (f"{parent}/{name}" if parent else name, cand)
+    return None
+
+
 @seg_router.post("/v1/classifier_file/save")
 def save_classifier_file(request: Request, body: dict = Body(...)):
     """
@@ -1712,8 +1761,14 @@ def save_classifier_file(request: Request, body: dict = Body(...)):
       - path | dest_path | classifier_path: destination file path (required)
       - copy_from_path (optional): if set, copy this server-side path to destination.
       - content_base64 (optional): raw file bytes; used only when copy_from_path is absent.
-      - fail_if_exists (optional): if true, return wrapped error code 409 instead of overwriting.
+      - fail_if_exists (optional): if true, never overwrite: a taken name gets
+        a free suffix ("name(1).tlcls").
+      - reuse_if_identical (optional, with content_base64): if a file under this
+        name or one of its suffixed names already holds these bytes (the
+        community download-time stamp aside), return that path ("mode":
+        "reused") instead of writing another copy.
 
+    Returns {"path", "size", "mode", "mtime"}: ``path`` is the one actually used.
     Parent directories are created as needed.
     """
     auth_header = request.headers.get("authorization") or request.headers.get("Authorization")
@@ -1723,6 +1778,28 @@ def save_classifier_file(request: Request, body: dict = Body(...)):
         return err
 
     dest_abs = resolve_path(dest_raw)
+    copy_from = body.get("copy_from_path") or body.get("source_path")
+    data = b""
+    if not copy_from:
+        b64 = body.get("content_base64")
+        if b64 is not None and b64 != "":
+            if not isinstance(b64, str):
+                return error_response("content_base64 must be a string when provided", code=400)
+            try:
+                data = base64.b64decode(b64, validate=True)
+            except Exception:
+                return error_response("Invalid base64 in content_base64", code=400)
+        if body.get("reuse_if_identical"):
+            reused = _find_identical_classifier(dest_raw, dest_abs, data)
+            if reused is not None:
+                try:
+                    reused_size = os.path.getsize(reused[1])
+                except OSError:
+                    reused_size = len(data)
+                return success_response({
+                    "path": reused[0], "size": reused_size, "mode": "reused",
+                    "mtime": _mtime_or_none(reused[1]),
+                })
     if body.get("fail_if_exists") and os.path.isfile(dest_abs):
         # An empty 0-byte file is the placeholder this same endpoint writes when
         # the Save flow gets interrupted before training writes the real model.
@@ -1753,7 +1830,6 @@ def save_classifier_file(request: Request, body: dict = Body(...)):
     parent = os.path.dirname(dest_abs)
     os.makedirs(parent, exist_ok=True)
 
-    copy_from = body.get("copy_from_path") or body.get("source_path")
     empty_if_missing = body.get("empty_if_missing_source", True)
     if copy_from:
         _, denied = authorize_read_or_response(
@@ -1773,17 +1849,6 @@ def save_classifier_file(request: Request, body: dict = Body(...)):
             size = 0
         return success_response({"path": dest_raw, "size": size, "mode": "copy"})
 
-    b64 = body.get("content_base64")
-    if b64 is None or b64 == "":
-        data = b""
-    else:
-        if not isinstance(b64, str):
-            return error_response("content_base64 must be a string when provided", code=400)
-        try:
-            data = base64.b64decode(b64, validate=True)
-        except Exception:
-            return error_response("Invalid base64 in content_base64", code=400)
-
     tmp = f"{dest_abs}.tmp.{os.getpid()}"
     try:
         with open(tmp, "wb") as f:
@@ -1800,7 +1865,12 @@ def save_classifier_file(request: Request, body: dict = Body(...)):
         logger.exception("classifier_file save failed")
         return error_response(f"Failed to write classifier file: {e}", code=500)
 
-    return success_response({"path": dest_raw, "size": len(data), "mode": "bytes"})
+    return success_response({
+        "path": dest_raw, "size": len(data), "mode": "bytes", "mtime": _mtime_or_none(dest_abs),
+    })
+
+
+_CLASSIFIER_ATTRS = ("model_name", "inherit_from")
 
 
 @seg_router.post("/v1/classifier_file/model_names")
@@ -1837,17 +1907,25 @@ def classifier_file_model_names(request: Request, body: dict = Body(...)):
         try:
             if p.lower().endswith(".tlcls"):
                 abs_path = resolve_path(p)
-                if (
-                    os.path.isfile(abs_path)
-                    and 0 < os.path.getsize(abs_path) <= 50 * 1024 * 1024
-                ):
+                size = os.path.getsize(abs_path) if os.path.isfile(abs_path) else 0
+                # The attributes sit at the head of the file: read them without
+                # loading the model, which parses every embedded training row
+                # (and was skipped outright above 50 MB, so a large file had no tag).
+                attrs = read_booster_attributes(abs_path, _CLASSIFIER_ATTRS) if size else None
+                if attrs is not None:
+                    if head_num_classes(abs_path) is None:
+                        attrs = None  # attributes at the head, no model at the end: cut short
+                elif 0 < size <= 50 * 1024 * 1024:
+                    # Another layout (older binary models): load it.
                     import xgboost as xgb
                     # The bare Booster: XGBClassifier needs scikit-learn, which
                     # the packaged service does not ship.
                     _booster = xgb.Booster()
                     _booster.load_model(abs_path)
-                    model_name = (_booster.attr("model_name") or "").strip()
-                    _inh = _booster.attr("inherit_from")
+                    attrs = {k: _booster.attr(k) for k in _CLASSIFIER_ATTRS}
+                if attrs is not None:
+                    model_name = (attrs.get("model_name") or "").strip()
+                    _inh = attrs.get("inherit_from")
                     if _inh:
                         try:
                             inherit_from = json.loads(_inh)

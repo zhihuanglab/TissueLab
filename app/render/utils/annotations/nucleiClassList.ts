@@ -52,8 +52,14 @@ export function applyIncomingNucleiClasses(opts: {
     }
   }
 
+  // A class that came from the store and that the store no longer lists is gone
+  // unless marks still use it: a re-run on another tissue replaced it (a Breast
+  // run's Epithelium after a Bone run). Classes added in the panel stay.
+  const incomingSet = new Set(incomingNames)
+  const keptLocally = (cls: NucleiClassEntry) =>
+    !incomingSet.has(cls.name) &&
+    (cls.persisted === false || cls.name === NEGATIVE_CONTROL || isAnnotated(cls))
   if (mergeMode === "ws") {
-    const incomingSet = new Set(incomingNames)
     const byName = new Map(current.map((cls) => [cls.name, cls]))
     let changed = false
     const ordered: NucleiClassEntry[] = incomingNames.map((name, index) => {
@@ -64,16 +70,19 @@ export function applyIncomingNucleiClasses(opts: {
       }
       if (current[index] !== existing) changed = true
       const next = colorByName.get(name)
-      if (next && next !== existing.color && name !== NEGATIVE_CONTROL) {
+      const recolor = !!next && next !== existing.color && name !== NEGATIVE_CONTROL
+      // A class added in the panel is the slide's once the backend lists it:
+      // a reset then drops it with the rest instead of keeping it as local.
+      if (recolor || existing.persisted === false) {
         changed = true
-        return { ...existing, color: next }
+        return { ...existing, ...(recolor ? { color: next } : {}), persisted: true }
       }
       return existing
     })
     // Local-only classes (added in the panel, not yet in any backend palette)
     // keep their relative order after the backend ones.
     for (const cls of current) {
-      if (!incomingSet.has(cls.name)) ordered.push(cls)
+      if (keptLocally(cls)) ordered.push(cls)
     }
     if (!changed && ordered.length === current.length && ordered.every((cls, i) => cls === current[i])) {
       return current
@@ -86,7 +95,7 @@ export function applyIncomingNucleiClasses(opts: {
 
   const finalClasses = incomingNames.map((name) => fromIncoming(name))
   for (const localClass of current) {
-    if (!finalClasses.some((cls) => cls.name === localClass.name)) {
+    if (keptLocally(localClass)) {
       finalClasses.push(localClass)
     }
   }
@@ -144,6 +153,23 @@ type ClassListRow = {
 
 function isAnnotated(cls: ClassListRow): boolean {
   return (cls.count ?? 0) > 0 || (cls.negativeCount ?? 0) > 0
+}
+
+/**
+ * A class list that replaces the store's, plus the types added in the panel
+ * that it lacks. The backend lists a type added here only once a mark uses it,
+ * so taking its list as is dropped the type before it was marked. `storeClasses`
+ * must be this slide's list.
+ */
+export function withPanelAddedClasses<T extends { name: string; persisted?: boolean }>(
+  incoming: readonly T[],
+  storeClasses: readonly T[],
+): T[] {
+  const incomingLower = new Set(incoming.map((cls) => cls.name.toLowerCase()))
+  const addedHere = storeClasses.filter(
+    (cls) => cls.persisted === false && !incomingLower.has(cls.name.toLowerCase()),
+  )
+  return [...incoming, ...addedHere]
 }
 
 /**

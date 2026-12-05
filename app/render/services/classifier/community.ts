@@ -28,6 +28,8 @@ export interface ClassifierData {
     size?: number;
     stars?: number;
   };
+  /** Whether the current user starred it; the public list computes it per doc. */
+  is_starred?: boolean;
 }
 
 export interface ClassifiersResponse {
@@ -57,6 +59,7 @@ export class ClassifiersService {
       
       return await apiFetch(url, {
         method: 'GET',
+        noSignInPrompt: true,
       });
     } catch (error) {
       console.error('Failed to get public classifiers:', error);

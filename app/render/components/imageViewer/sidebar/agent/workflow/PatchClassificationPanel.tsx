@@ -39,6 +39,7 @@ import { formatPath } from "@/utils/common/path.utils";
 ;
 import {
   getDefaultOutputPath,
+  keepsUnlistedPatchClass,
   prepareAndStartClassificationWorkflow,
   registerPatchClassOperationsBridge,
   normalizePendingClassOperations,
@@ -178,6 +179,9 @@ export const PatchClassificationPanel: React.FC<PatchClassificationPanelProps> =
   const { assertWritable, allowed: pathWritable, tooltip: writeBlockTitle } = usePathWriteAccess(currentPath || selectedFolder);
 
   const [formattedPath, setFormattedPath] = useState(formatPath(currentPath ?? ""));
+  // The slide a reply is for still on screen (formattedPath follows currentPath a render late).
+  const slidePathsRef = useRef({ formattedPath, currentPath });
+  slidePathsRef.current = { formattedPath, currentPath };
   
   // Get current path and selected model from FileBrowserSidebar
   const activeInstanceId = useSelector((state: RootState) => state.wsi.activeInstanceId);
@@ -232,6 +236,7 @@ export const PatchClassificationPanel: React.FC<PatchClassificationPanelProps> =
   // so all classes inside classifier are always visible in panel.
   const syncPatchClassesFromBackendIfClassifier = useCallback(async () => {
     if (!formattedPath || !activeInstanceId || !hasClassifierApplied) return;
+    const requested = slidePathsRef.current;
     try {
       const resp = await segFetch(activeInstanceId, `${AI_SERVICE_API_ENDPOINT}/seg/v1/patch_classification`, {
         method: 'GET',
@@ -264,6 +269,24 @@ export const PatchClassificationPanel: React.FC<PatchClassificationPanelProps> =
           })
         : names.map((_: string, i: number) => i);
       const counts = coerceCounts(payload.class_counts, names.length);
+
+      // The store's list is another slide's once the slide changed.
+      if (
+        slidePathsRef.current.formattedPath !== requested.formattedPath ||
+        slidePathsRef.current.currentPath !== requested.currentPath
+      ) return;
+      // A type added here is listed by the server only once a run has it, so
+      // taking the server's list as is dropped it on the next refresh, before
+      // it was run. Same rule as the viewer's load (types a "not X" mark uses stay too).
+      const keepsUnlisted = keepsUnlistedPatchClass(patchNegativeCountsFromPayload(payload));
+      const local = store.getState().annotations.patchClassificationData;
+      (local?.class_name ?? []).forEach((name, i) => {
+        if (names.includes(name) || !keepsUnlisted(name)) return;
+        names.push(name);
+        colors.push(ensureHash(local?.class_hex_color?.[i] ?? '#aaaaaa'));
+        classIds.push(Math.max(-1, ...classIds) + 1);
+        counts.push(0);
+      });
 
       dispatch(setPatchClassificationData({
         class_id: classIds,
@@ -423,18 +446,37 @@ export const PatchClassificationPanel: React.FC<PatchClassificationPanelProps> =
           normalized.class_counts.some((count: number) => count > 0);
 
         if (hasBackendClasses) {
-          const currentClassNames = normalized.class_name.map((n: string) => n.toLowerCase());
+          // The prompt's types replace the list, as without marks below, but a
+          // type a mark uses ("is X" or "not X") stays with its marks.
+          const promptLower = new Set(normalizedPromptClasses.map((n) => n.toLowerCase()));
+          const negativeCounts = store.getState().annotations.patchNegativeCounts ?? {};
+          const keep = normalized.class_name.map((name: string, idx: number) =>
+            isNegativeControl(name) ||
+            promptLower.has(name.toLowerCase()) ||
+            (Number(normalized.class_counts?.[idx]) || 0) > 0 ||
+            (negativeCounts[name] ?? 0) > 0
+          );
+          const kept: PatchClassificationData = keep.every(Boolean) ? normalized : {
+            class_id: normalized.class_id.filter((_: number, idx: number) => keep[idx]),
+            class_name: normalized.class_name.filter((_: string, idx: number) => keep[idx]),
+            class_hex_color: normalized.class_hex_color.filter((_: string, idx: number) => keep[idx]),
+            ...(normalized.class_counts ? {
+              class_counts: normalized.class_counts.filter((_: number, idx: number) => keep[idx])
+            } : {})
+          };
+          const currentClassNames = kept.class_name.map((n: string) => n.toLowerCase());
           const newClasses: string[] = [];
-          
+
           normalizedPromptClasses.forEach((className: string) => {
             if (!currentClassNames.includes(className.toLowerCase())) {
               newClasses.push(className);
             }
           });
-          
+
           if (newClasses.length > 0) {
             const incoming: PatchClassificationData = {
-              class_id: newClasses.map((_, idx) => normalized.class_id.length + idx),
+              // Past the largest id: ids are not contiguous once types are dropped.
+              class_id: newClasses.map((_, idx) => Math.max(-1, ...kept.class_id.map(Number).filter(Number.isFinite)) + 1 + idx),
               class_name: newClasses,
               class_hex_color: newClasses.map(name =>
                 isNegativeControl(name)
@@ -443,8 +485,10 @@ export const PatchClassificationPanel: React.FC<PatchClassificationPanelProps> =
               ),
             };
             
-            const merged = mergePatchClassificationData(patchClassificationData as PatchClassificationData, incoming);
+            const merged = mergePatchClassificationData(kept, incoming);
             dispatch(setPatchClassificationData(merged as any));
+          } else if (kept !== normalized) {
+            dispatch(setPatchClassificationData(kept as any));
           }
         } else {
           const currentClassNames = normalized.class_name.map((n: string) => n.toLowerCase());

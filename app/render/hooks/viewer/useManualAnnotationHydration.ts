@@ -47,11 +47,9 @@ export function useManualAnnotationHydration(params: UseManualAnnotationHydratio
   const settledKeyRef = useRef<string | null>(null);
   const [peerDiskRev, setPeerDiskRev] = useState(0);
 
+  // A new annotator has none of the listed annotations: forget the settle.
+  // Checked in the effect below (the only reader), not during render.
   const prevAnnotatorRef = useRef(annotatorInstance);
-  if (prevAnnotatorRef.current !== annotatorInstance) {
-    prevAnnotatorRef.current = annotatorInstance;
-    settledKeyRef.current = null;
-  }
 
   // Peer pane wrote the same sidecar — re-pull.
   // (delete-fail repair sends instanceId:'' so this pane also re-pulls.)
@@ -71,6 +69,10 @@ export function useManualAnnotationHydration(params: UseManualAnnotationHydratio
   }, [instanceId, currentPath]);
 
   useEffect(() => {
+    if (prevAnnotatorRef.current !== annotatorInstance) {
+      prevAnnotatorRef.current = annotatorInstance;
+      settledKeyRef.current = null;
+    }
     // Inactive: drop settle so activate / switch-back can re-list after a failure.
     if (!isActive) {
       settledKeyRef.current = null;

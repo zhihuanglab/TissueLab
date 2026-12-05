@@ -42,6 +42,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { VirtualRows, renderBlockSpacer, renderTableSpacer, useIsDesktopLayout } from './FileManager/VirtualRows';
 
 import { validateItemName } from '@/utils/common/string.utils';
+import runExclusive, { runExclusiveByKey } from '@/utils/common/runExclusive';
 import { ConversionJobStatus, enqueueH5ToZarr, getConversionJobStatus } from '@/services/data.service';
 import { createInstance, getPreviewAsync, loadFileData, uploadFilePath } from '@/services/file.service';
 import { setCurrentImagePath, setSelectedFolder } from '@/store/slices/fileManagerSlice';
@@ -83,6 +84,20 @@ type ConversionJobState = {
 
 type ConversionJobMap = Record<string, ConversionJobState>;
 
+// Length of a file name without its extension (".ome.tif" counts as one).
+// A dot-file or a name with no dot is all stem.
+function fileStemLength(name: string): number {
+  const compound = name.match(/\.ome\.tiff?$/i);
+  if (compound) return name.length - compound[0].length;
+  const dot = name.lastIndexOf('.');
+  return dot > 0 ? dot : name.length;
+}
+
+// Electron wraps a handler's error as "Error invoking remote method 'x': Error: <message>".
+function ipcErrorMessage(err: unknown, fallback: string): string {
+  return getErrorMessage(err, fallback).replace(/^Error invoking remote method '[^']*':\s*(?:\w*Error:\s*)?/, '');
+}
+
 function getOpenInSystemFileManagerMenuLabel(): string {
   if (typeof navigator === 'undefined') return 'Open in File Manager';
   const pf = navigator.platform || '';
@@ -111,7 +126,7 @@ const LocalFileManager = () => {
   const [showNonImageFiles, setShowNonImageFiles] = useState(false);
   const [viewMode, setViewMode] = useState<'tree' | 'table'>('tree');
   const [dialog, setDialog] = useState<
-    { type: 'create-folder' | 'rename'; path?: string; } |
+    { type: 'create-folder' | 'rename'; path?: string; isDir?: boolean; } |
     null
   >(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -347,7 +362,22 @@ const LocalFileManager = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rootFolder]);
 
-  const handleWsiUpload = async (absolutePath: string) => {
+  // One slide open at a time: a double click (or a click while the first
+  // open is still running) would otherwise create two viewer instances and
+  // push the route twice.
+  const openingSlideRef = useRef(false);
+  const handleWsiUpload = (path: string) => runExclusive(openingSlideRef, () => openWsi(path));
+  // Held while create-folder / rename runs; the dialog stays open until it finishes,
+  // so a second click or Enter would run it again.
+  const dialogSubmitBusyRef = useRef(false);
+  // Mirrors the ref for rendering: the dialog can't be dismissed while it runs, so a
+  // second dialog can't open, lose its submit to the lock, and be closed by this one.
+  const [dialogSubmitting, setDialogSubmitting] = useState(false);
+  // H5 files whose convert request is in flight; `conversionJobs` only has them once
+  // it answers, so a second click would send another request whose 409 drops the job.
+  const convertStartingRef = useRef<Set<string>>(new Set());
+
+  const openWsi = async (absolutePath: string) => {
     dispatch(setWsiOpening(true)); // full-screen loading cover until the viewer renders
     try {
       console.log('LocalFileManager: Starting WSI upload for:', absolutePath);
@@ -614,15 +644,20 @@ const LocalFileManager = () => {
     if (nameError) { toast.error(nameError); return; }
     const sep = currentDirectory?.includes('\\') ? '\\' : '/';
     const newPath = currentDirectory ? `${currentDirectory}${sep}${folderName}` : folderName;
-    try {
-      await electron.invoke('create-local-folder', newPath);
-      await fetchFiles(currentDirectory);
-      toast.success('Folder created successfully');
-    } catch (err: any) {
-      const message = getErrorMessage(err, 'Failed to create folder');
-      toast.error(message);
-      setError(message);
-    } finally { setDialog(null); }
+    await runExclusive(dialogSubmitBusyRef, async () => {
+      setDialogSubmitting(true);
+      try {
+        await electron.invoke('create-local-folder', newPath);
+        await fetchFiles(currentDirectory);
+        toast.success('Folder created successfully');
+      } catch (err: any) {
+        // A toast only: the error slot replaces the whole listing.
+        toast.error(ipcErrorMessage(err, 'Failed to create folder'));
+      } finally {
+        setDialogSubmitting(false);
+        setDialog(null);
+      }
+    });
   };
 
   const handleRename = async (newName: string) => {
@@ -638,15 +673,20 @@ const LocalFileManager = () => {
     const sep = oldPath.includes('\\') ? '\\' : '/';
     const newPath = dir ? `${dir}${sep}${newName}` : newName;
 
-    try {
-      await electron.invoke('rename-local-file', oldPath, newPath);
-      await fetchFiles(currentDirectory);
-      toast.success('Item renamed successfully');
-    } catch (err: any) {
-      const message = getErrorMessage(err, 'Failed to rename item');
-      toast.error(message);
-      setError(message);
-    } finally { setDialog(null); }
+    await runExclusive(dialogSubmitBusyRef, async () => {
+      setDialogSubmitting(true);
+      try {
+        await electron.invoke('rename-local-file', oldPath, newPath);
+        await fetchFiles(currentDirectory);
+        toast.success('Item renamed successfully');
+      } catch (err: any) {
+        // A toast only: the error slot replaces the whole listing.
+        toast.error(ipcErrorMessage(err, 'Failed to rename item'));
+      } finally {
+        setDialogSubmitting(false);
+        setDialog(null);
+      }
+    });
   };
 
   const handleShowInSystemFileManager = useCallback(
@@ -673,38 +713,40 @@ const LocalFileManager = () => {
       return;
     }
 
-    try {
-      const job = await enqueueH5ToZarr({
-        source_path: item.path,
-        overwrite: true,
-      });
+    await runExclusiveByKey(convertStartingRef.current, item.path, async () => {
+      try {
+        const job = await enqueueH5ToZarr({
+          source_path: item.path,
+          overwrite: true,
+        });
 
-      setConversionJobs(prev => ({
-        ...prev,
-        [item.path]: {
-          jobId: job.jobId,
-          status: job.status,
-          error: job.error ?? null,
-          result: job.result,
-          enqueuedAt: job.enqueuedAt,
-          startedAt: job.startedAt ?? null,
-          finishedAt: job.finishedAt ?? null,
-          originalPath: item.path,
-          serverSourcePath: job.sourcePath || item.path,
-          serverTargetPath: job.targetPath,
-        },
-      }));
+        setConversionJobs(prev => ({
+          ...prev,
+          [item.path]: {
+            jobId: job.jobId,
+            status: job.status,
+            error: job.error ?? null,
+            result: job.result,
+            enqueuedAt: job.enqueuedAt,
+            startedAt: job.startedAt ?? null,
+            finishedAt: job.finishedAt ?? null,
+            originalPath: item.path,
+            serverSourcePath: job.sourcePath || item.path,
+            serverTargetPath: job.targetPath,
+          },
+        }));
 
-      toast.success('Conversion task has been queued.');
-    } catch (err: any) {
-      const errorMessage = getConversionErrorMessage(err, 'Failed to start conversion task.');
-      toast.error(errorMessage);
-      setConversionJobs(prev => {
-        const next = { ...prev };
-        delete next[item.path];
-        return next;
-      });
-    }
+        toast.success('Conversion task has been queued.');
+      } catch (err: any) {
+        const errorMessage = getConversionErrorMessage(err, 'Failed to start conversion task.');
+        toast.error(errorMessage);
+        setConversionJobs(prev => {
+          const next = { ...prev };
+          delete next[item.path];
+          return next;
+        });
+      }
+    });
   };
 
   const requestSort = (key: 'name' | 'mtime' | 'size' | 'type') => {
@@ -733,7 +775,7 @@ const LocalFileManager = () => {
       <DropdownMenuContent>
         <DropdownMenuItem onSelect={() => {
           setTimeout(() => {
-            setDialog({ type: 'rename', path: item.path })
+            setDialog({ type: 'rename', path: item.path, isDir: item.is_dir })
           }, 50)
         }}>
           <Edit className="h-4 w-4 mr-2" /> Rename
@@ -970,9 +1012,9 @@ const LocalFileManager = () => {
     if (!dialog) return null;
     if (dialog.type === 'create-folder' || dialog.type === 'rename') {
       const isRename = dialog.type === 'rename';
-      const defaultValue = isRename ? dialog.path?.split('/').pop() : '';
+      const defaultValue = isRename ? dialog.path?.split(/[\\/]/).pop() : '';
       return (
-        <Dialog open onOpenChange={() => setDialog(null)}>
+        <Dialog open onOpenChange={(open) => { if (!open && !dialogSubmitting) setDialog(null); }}>
           <DialogContent className="bg-background text-foreground">
             <DialogHeader>
               <DialogTitle>{isRename ? 'Rename Item' : 'Create New Folder'}</DialogTitle>
@@ -980,6 +1022,22 @@ const LocalFileManager = () => {
                 <Input
                   ref={inputRef}
                   defaultValue={defaultValue}
+                  onFocus={(e) => {
+                    // For a file, select the name but not the extension, as
+                    // Finder and Explorer do: typing over it keeps the file a
+                    // slide. The dialog's focus trap selects the whole name
+                    // right after focusing (and again when focus comes back
+                    // from the closing menu), so narrow it one tick later —
+                    // only while the untouched name is wholly selected.
+                    if (!isRename || dialog.isDir) return;
+                    const input = e.currentTarget;
+                    setTimeout(() => {
+                      if (input.value === defaultValue && input.selectionStart === 0
+                        && input.selectionEnd === input.value.length) {
+                        input.setSelectionRange(0, fileStemLength(input.value));
+                      }
+                    }, 0);
+                  }}
                   placeholder={isRename ? "Enter new name" : "Enter folder name"}
                   className="mt-4"
                   onKeyDown={(e) => {

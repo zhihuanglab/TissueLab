@@ -18,6 +18,7 @@ from app.core.auth import AuthUser, get_auth_user, get_optional_auth_user
 from app.core.access import (
     authorize_read_or_response,
     authorize_read_or_response_async,
+    guard_classifier_saves,
     guard_instance_owner,
     guard_write_path,
     guard_write_path_async,
@@ -56,6 +57,7 @@ from app.utils import resolve_path
 from app.utils.bundle import filter_catalog_for_current_platform as service_filter_catalog
 from app.utils.bundle import generate_install_events as service_generate_install_events
 from app.utils.bundle import resolve_download_url as service_resolve_download_url
+from app.utils.bundle import bundle_downloadable as service_bundle_downloadable
 from app.utils.bundle import find_bundle as service_find_bundle
 from app.utils.bundle import assert_gcs_uri_in_catalog as service_assert_gcs_uri_in_catalog
 from app.utils.bundle import load_catalog as service_load_catalog
@@ -67,7 +69,7 @@ from app.utils.workflow.ovr_classifiers import (
     non_binary_ovr_classifiers,
     non_binary_ovr_message,
 )
-from app.utils.workflow.path_fields import convert_paths_recursive
+from app.utils.workflow.path_fields import classifier_save_paths, convert_paths_recursive
 from app.utils.workflow.register import (
     list_available_conda_envs,
     stop_custom_node_env,
@@ -228,7 +230,7 @@ def get_bundle_download_url(payload: dict = Body(...)):
 
     Plain JSON (not the app envelope) — the renderer's node installer reads
     ``download_url`` straight off the body; HTTP 404 when the catalog has no
-    bundle for that platform.
+    bundle for that platform or its archive cannot be downloaded.
     """
     model_name = (payload.get("model_name") or "").strip()
     platform = (payload.get("platform") or "").strip()
@@ -240,6 +242,10 @@ def get_bundle_download_url(payload: dict = Body(...)):
     res = service_resolve_download_url(bundle.get("gcs_uri", ""), filename=bundle.get("filename"))
     if res.get("status") != "success":
         return JSONResponse(status_code=500, content={"success": False, "message": res.get("message", "Failed to resolve URL")})
+    # A catalog entry whose archive is not public would only fail later as a
+    # broken multi-GB download; answer like a missing bundle instead.
+    if service_bundle_downloadable(res["signed_url"]) is False:
+        return JSONResponse(status_code=404, content={"success": False, "message": f"The {model_name} installer is not published yet"})
     return JSONResponse(content={
         "success": True,
         "download_url": res["signed_url"],
@@ -424,6 +430,11 @@ async def _patch_batch_items(raw_items: list, request: Request):
             return None, denied
         payload = raw.get("payload")
         if isinstance(payload, dict):
+            denied = await asyncio.to_thread(
+                guard_classifier_saves, request, classifier_save_paths(payload), "save classifier"
+            )
+            if denied is not None:
+                return None, denied
             payload = patch_paths_recursive(payload)
         patched_items.append({"path": path, "zarr_path": zarr_path, "payload": payload})
     ovr_error = await _non_binary_ovr_response([item["payload"] for item in patched_items])
@@ -764,6 +775,12 @@ async def start_workflow_from_frontend(frontend_data: dict, background_tasks: Ba
     # Check public read-only directory restriction BEFORE path processing
     zarr_path = frontend_data.get("zarr_path", "")
     _, denied = await guard_write_path_async(request, zarr_path, "run workflow")
+    if denied is not None:
+        return denied
+    # The classifiers the run trains into are writes too.
+    denied = await asyncio.to_thread(
+        guard_classifier_saves, request, classifier_save_paths(frontend_data), "save classifier"
+    )
     if denied is not None:
         return denied
     

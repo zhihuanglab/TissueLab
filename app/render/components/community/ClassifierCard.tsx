@@ -37,7 +37,7 @@ export default function ClassifierCard({
   onStatsUpdate,
 }: ClassifierCardProps) {
   const router = useRouter()
-  const [isStarred, setIsStarred] = useState(false)
+  const [isStarred, setIsStarred] = useState(classifier.is_starred ?? false)
   const [starCount, setStarCount] = useState(classifier.stats.stars || 0)
   const [downloadCount, setDownloadCount] = useState(classifier.stats.downloads || 0)
   const [isStarring, setIsStarring] = useState(false)
@@ -113,8 +113,11 @@ export default function ClassifierCard({
     }
   }
 
-  // Get data when initializing
+  // Get data when initializing — unless the list this card came from already
+  // has it (the public list carries stars, downloads and `is_starred`), which
+  // made every card repeat a request its parent had just answered.
   useEffect(() => {
+    if (classifier.is_starred !== undefined) return
     fetchLatestData()
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [classifier.id])

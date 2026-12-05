@@ -1,6 +1,7 @@
 from collections import defaultdict, deque
 import asyncio
 import copy
+import json
 import logging
 import os
 import requests
@@ -24,6 +25,22 @@ logger = logging.getLogger(__name__)
 _HTTP_MAX_RETRIES = 3
 _HTTP_RETRY_BASE_DELAY = 1.0  # seconds; exponential backoff: 1s, 2s, 4s
 _AIOHTTP_RETRY_ERRORS = (ClientConnectorError, asyncio.TimeoutError, ServerTimeoutError)
+# A remote node is started by its host, not by us: wait only long enough for a blip.
+_REMOTE_NODE_WAIT_S = 6
+
+
+async def _raise_for_node_status(resp: aiohttp.ClientResponse) -> None:
+    """raise_for_status that keeps the node's own reason (FastAPI's `detail`)."""
+    if resp.status < 400:
+        return
+    text = await resp.text(errors="replace")
+    try:
+        body = json.loads(text)
+    except ValueError:
+        body = None
+    detail = body.get("detail") if isinstance(body, dict) else None
+    raise ClientResponseError(resp.request_info, resp.history, status=resp.status,
+                              message=str(detail or text[:500] or resp.reason), headers=resp.headers)
 
 
 async def _arequest_with_retry(
@@ -41,7 +58,7 @@ async def _arequest_with_retry(
     for attempt in range(max_retries):
         try:
             async with session.request(method, url, **kwargs) as resp:
-                resp.raise_for_status()
+                await _raise_for_node_status(resp)
                 try:
                     return await resp.json(content_type=None)
                 except Exception:
@@ -252,7 +269,11 @@ class TaskNodeManager:
 
                 try:
                     read_payload = self._build_read_payload(node_name, input_data, dependencies)
-                    await _arequest_with_retry(session, "post", f"{base_url}/read", json=read_payload)
+                    read_response = await _arequest_with_retry(session, "post", f"{base_url}/read", json=read_payload)
+                    # Nodes that bind /execute to their /read return a request_id;
+                    # echo it. Others accept and ignore an empty body.
+                    request_id = read_response.get("request_id") if isinstance(read_response, dict) else None
+                    execute_data = {"request_id": request_id} if request_id else {}
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
@@ -261,10 +282,12 @@ class TaskNodeManager:
 
                 # /execute — NO retry; this await is the cancellable long poll.
                 try:
-                    async with session.post(f"{base_url}/execute", json={}) as r_exec:
-                        r_exec.raise_for_status()
+                    async with session.post(f"{base_url}/execute", json=execute_data) as r_exec:
+                        await _raise_for_node_status(r_exec)
                         output_json = await r_exec.json(content_type=None)
                     output_json = output_json or {}
+                    if output_json.get("status") == "cancelled":
+                        return {"status": "cancelled", "message": output_json.get("message", "Cancelled")}
                     # Nodes answer HTTP 200 with {"status": "error", "message": ...}
                     # ("Please /init first", "Zarr path not configured", a caught
                     # exception, ...) and usually no "output" key at all. Returning
@@ -287,17 +310,50 @@ class TaskNodeManager:
     def _wait_for_node(self, node, timeout=60):
         """Wait for node service to become available with exponential backoff."""
         base_url = self._get_node_base_url(node.name, node.port)
+        # Nothing here starts a remote node, so waiting for one to come up only
+        # delays the failure (30 s for a node that went down). Give it a few
+        # retries for a blip, then say which address could not be reached.
+        is_remote = self._is_remote_node(node.name)[0]
+        if is_remote:
+            timeout = min(timeout, _REMOTE_NODE_WAIT_S)
         start_time = time.time()
         delay = 0.5
+        last_error = None
         while time.time() - start_time < timeout:
+            # Keep a probe inside the budget: a black-holed host otherwise holds
+            # each attempt for the full connect timeout.
+            probe_timeout = max(1.0, min(5.0, timeout - (time.time() - start_time)))
             try:
-                response = requests.get(f"{base_url}/status", timeout=5)
+                response = requests.get(f"{base_url}/status", timeout=probe_timeout)
                 if response.status_code == 200:
                     return True
-            except Exception:
-                pass
-            time.sleep(min(delay, timeout - (time.time() - start_time)))
+                last_error = f"HTTP {response.status_code}"
+            # ConnectTimeout is also a ConnectionError: check timeouts first, or a
+            # host that never answers is reported as "connection refused".
+            except requests.exceptions.Timeout:
+                # The last probe is cut to what is left of the budget and can time
+                # out before a refusal arrives (Windows retries the SYN for ~2 s):
+                # keep the earlier, more specific reason.
+                last_error = last_error or "timed out"
+            except requests.exceptions.ConnectionError as e:
+                text = str(e).lower()
+                last_error = (
+                    "connection refused"
+                    if "refused" in text or "10061" in text
+                    else "could not connect"
+                )
+            except Exception as e:
+                last_error = str(e)
+            # A probe can outlive the budget (5s connect timeout to a black-holed
+            # host), which made this negative and raised ValueError instead of
+            # the TimeoutError below.
+            time.sleep(max(0.0, min(delay, timeout - (time.time() - start_time))))
             delay = min(delay * 1.5, 5.0)  # Cap backoff at 5s
+        if is_remote:
+            raise TimeoutError(
+                f"Remote node {node.name} at {base_url.split('://', 1)[-1]} is not reachable "
+                f"({last_error}). Check that it is running and connected, then run again."
+            )
         raise TimeoutError(f"Node {node.name} service did not start within {timeout} seconds")
 
     def _is_remote_node(self, node_name: str) -> tuple[bool, str | None, str | None]:

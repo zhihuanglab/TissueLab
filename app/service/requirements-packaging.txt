@@ -37,17 +37,20 @@ tiffslide==3.0.1
 imagecodecs==2026.3.6
 fastslide==0.8.0
 # pyvips wrapper only. The pyvips[binary] wheel ships a cut-down libvips
-# (no OpenSlide / JPEG-2000 / HEIF / JXL loaders); on Windows use the full
-# "vips-dev-w64-all" build, unpacked at C:\vips (or TL_VIPS_DIR) with its bin
-# folder on PATH. main.py adds it at startup and main_windows.spec bundles it.
+# (no OpenSlide / JPEG-2000 / HEIF / JXL loaders), so the service uses a full
+# build: on Windows the "vips-dev-w64-all" zip that `python
+# scripts/fetch_libvips.py` unpacks into vendor/ (or one at TL_VIPS_DIR, or on
+# PATH); on macOS `brew install vips` (or TL_VIPS_DIR). app/core/libvips.py
+# finds it at startup and the PyInstaller spec bundles it.
 pyvips==3.2.0
 
 # Radiology / extra slide formats — imported by tissuelab_sdk.wrapper
 nibabel==5.4.2
 pydicom==3.0.2
-# CZI: only tissuelab_sdk/wrapper/windows.py imports czifile, and czifile
-# 2019.7.2.1 needs tifffile.stripnull, which modern tifffile removed. Windows
-# reads CZI through pylibCZIrw instead, so czifile is deliberately not shipped.
+# CZI (Windows only): tissuelab_sdk/wrapper/windows.py imports czifile and
+# pylibCZIrw. czifile comes in through tissuelab_sdk (>=2019.7.2.3 on Windows,
+# which no longer needs the tifffile helpers modern tifffile dropped);
+# main_windows.spec bundles both.
 pylibCZIrw; sys_platform == 'win32'
 pywin32; sys_platform == 'win32'
 

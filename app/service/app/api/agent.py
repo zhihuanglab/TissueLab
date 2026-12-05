@@ -17,6 +17,7 @@ from pydantic import BaseModel
 from app.core.auth import AuthUser, get_auth_user
 from app.core.errors import AppErrors
 from app.core.logger import logger
+from app.middlewares.origin_guard import LOCAL_HOSTS, renderer_ports
 from app.core.response import error_response, success_response
 from app.api.discovery import discovery_router
 from app.services.agent.workflow_agent import (
@@ -539,33 +540,16 @@ class ModelSettingsRequest(BaseModel):
     fields: Dict[str, Optional[str]]
 
 
-_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
-# Ports the renderer is served from: Electron starts Next.js on the first free
-# port from 3000 (100 tries), `next dev` defaults to 3000. TL_RENDERER_PORTS
-# ("3000-3099", "3000,4000", …) changes them for another setup.
-_DEFAULT_RENDERER_PORTS = "3000-3099"
-
-
-def _renderer_ports() -> set:
-    ports = set()
-    for part in (os.getenv("TL_RENDERER_PORTS") or _DEFAULT_RENDERER_PORTS).split(","):
-        low, _, high = part.strip().partition("-")
-        try:
-            ports.update(range(int(low), int(high or low) + 1))
-        except ValueError:
-            continue
-    return ports
-
-
 def _require_local_origin(origin: Optional[str] = Header(None)) -> None:
-    """CORS is open and every caller is the local user, so without this any web
-    page the user opens - a dev server or Jupyter on localhost included - could
-    point the agent at its own server and receive the key, or read the endpoints.
+    """Every caller is the local user, so without this a page on another local
+    port - a dev server or Jupyter on localhost - could point the agent at its own
+    server and receive the key, or read the endpoints.
     Browsers always send Origin on a cross-origin request; allowed are the app's
     renderer (localhost on a renderer port, see TL_RENDERER_PORTS) and clients
     that send none (Electron's file://, non-browser). "null" (sandboxed iframes,
     opaque origins) is rejected on purpose, and so is any other host name, which
-    also keeps DNS rebinding out."""
+    also keeps DNS rebinding out. Stricter than OriginGuardMiddleware on purpose:
+    neither the service's own pages nor TL_ALLOWED_ORIGINS get the keys."""
     if origin is None or origin.startswith("file://"):
         return
     try:
@@ -573,7 +557,7 @@ def _require_local_origin(origin: Optional[str] = Header(None)) -> None:
         host, port = parsed.hostname, parsed.port
     except ValueError:
         host = port = None
-    if host not in _LOCAL_HOSTS or port not in _renderer_ports():
+    if host not in LOCAL_HOSTS or port not in renderer_ports():
         raise AppErrors.USER_FORBIDDEN("Model settings can only be read or changed from the TissueLab app.")
 
 

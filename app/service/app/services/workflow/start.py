@@ -41,6 +41,40 @@ async def start_workflow_from_frontend(frontend_data: dict, uid: str = None, aut
     - On success: {"success": True, "message": "...", "workflow_id": id, "task_info": {...}}
     - On failure: {"success": False, "error": "error message"}
     """
+    reserved_before = user_active_executions.get(uid)
+    try:
+        return await _start_workflow(frontend_data, uid, auth_header)
+    except BaseException:
+        # Includes CancelledError (the client went away mid-start).
+        _abandon_crashed_reservation(uid, reserved_before)
+        raise
+
+
+def _abandon_crashed_reservation(uid: Optional[str], reserved_before: Optional[str]) -> None:
+    """
+    Cancel the placeholder execution a start left behind by raising.
+
+    Failures that return go through `_fail`. One that raises after the reservation
+    left it queued with no tasks, which the scheduler never sweeps, so every later
+    start for this user answered 409 "already has a workflow running".
+    """
+    execution_id = user_active_executions.get(uid)
+    if not execution_id or execution_id == reserved_before:
+        return
+    execution = workflow_executions.get(execution_id)
+    if execution is None or execution.tasks or execution.script_prompt:
+        return
+    if is_cancel_owned_status(execution.status):
+        return
+    execution.status = WorkflowStatus.CANCELLED
+    user_active_executions.pop(uid, None)
+    ui = tasks_svc.user_workflow_status.get(uid)
+    if ui and ui.get("execution_id") == execution_id:
+        ui["status"] = WorkflowStatus.CANCELLED
+        ui["is_generating"] = False
+
+
+async def _start_workflow(frontend_data: dict, uid: Optional[str], auth_header: str | None):
     if not uid:
         return {"success": False, "error": "User ID (uid) is required for workflow execution"}
     

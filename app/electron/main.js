@@ -8,6 +8,7 @@ const http = require('http');
 const net = require('net');
 const { downloadFile, extractAndPersist } = require('./ipc/tasknode-helpers');
 const { getServiceRoot } = require('./ipc/service-root');
+const { renameLocalItem } = require('./ipc/local-files');
 const { setupProtocolHandlers, registerProtocolClient } = require('./ipc/protocol-helpers');
 const { performGoogleOAuth, cancelGoogleOAuth, refreshGoogleToken } = require('./ipc/oauth-helpers');
 
@@ -558,10 +559,7 @@ ipcMain.handle('create-local-folder', async (event, folderPath) => {
 });
 
 // rename file
-ipcMain.handle('rename-local-file', async (event, oldPath, newPath) => {
-  await fs.rename(oldPath, newPath);
-  return true;
-});
+ipcMain.handle('rename-local-file', (event, oldPath, newPath) => renameLocalItem(oldPath, newPath));
 
 // Reveal file or folder in Explorer / Finder / file manager
 ipcMain.handle('show-item-in-folder', async (event, fullPath) => {
@@ -1011,34 +1009,75 @@ ipcMain.on('update-titlebar-overlay', (event, { isModalOpen, currentTheme }) => 
   }
 });
 
+const BACKEND_WAIT_LIMIT_MS = 10 * 60_000;
+
+// Startup cannot finish (no main window yet): say why and exit, instead of
+// leaving a frameless, always-on-top splash the user cannot close.
+function failStartup(reason) {
+  if (backendMonitorInterval) {
+    clearInterval(backendMonitorInterval);
+    backendMonitorInterval = null;
+  }
+  console.error(`[ELECTRON] Startup failed: ${reason}`);
+  try {
+    if (splashWindow && !splashWindow.isDestroyed()) splashWindow.close();
+  } catch (e) { /* already gone */ }
+  dialog.showErrorBox('Startup Error', `${reason}
+
+The application will now exit. Start TissueLab again; if it keeps failing, restart your computer and then reinstall TissueLab.`);
+  app.quit();
+}
+
 // Function to start monitoring backend service availability
 function startBackendMonitoring() {
   console.log('[ELECTRON] Starting backend service monitoring...');
   const port = getBackendPort();
-  
-  backendMonitorInterval = setInterval(async () => {
+  const startedAt = Date.now();
+
+  // The wait may be long: let the splash go behind other windows and show up in
+  // the taskbar / Dock so the user can still reach (and quit) the app.
+  try {
+    if (splashWindow && !splashWindow.isDestroyed()) {
+      splashWindow.setAlwaysOnTop(false);
+      splashWindow.setSkipTaskbar(false);
+    }
+  } catch (e) { /* splash closing */ }
+
+  if (backendMonitorInterval) clearInterval(backendMonitorInterval);
+  const interval = setInterval(async () => {
     const isReady = await checkBackendHealth(port);
+    // Superseded or already handled while this check was in flight.
+    if (backendMonitorInterval !== interval) return;
+    if (!isReady && !mainWindow && Date.now() - startedAt >= BACKEND_WAIT_LIMIT_MS) {
+      failStartup(`The TissueLab backend service did not start within ${Math.round(BACKEND_WAIT_LIMIT_MS / 60_000)} minutes.`);
+      return;
+    }
     if (isReady) {
       console.log(`[ELECTRON] Backend service detected on port ${port}! Opening main window...`);
       
-      if (backendMonitorInterval) {
-        clearInterval(backendMonitorInterval);
-        backendMonitorInterval = null;
-      }
-      
-      createWindow();
+      clearInterval(interval);
+      backendMonitorInterval = null;
+
+      if (!mainWindow || mainWindow.isDestroyed()) createWindow();
     }
   }, 5000);
+  backendMonitorInterval = interval;
 }
 
 function checkBackendReady(port, callback, maxAttempts = 60) {
   let attempts = 0;
-  
+  // A health check can take up to 2 s while one starts every second, so checks
+  // overlap; only the first verdict counts (callback runs exactly once).
+  let settled = false;
+
   const check = async () => {
+    if (settled) return;
     attempts++;
     const isReady = await checkBackendHealth(port);
-    
+    if (settled) return;
+
     if (isReady) {
+      settled = true;
       console.log(`[ELECTRON] Backend service is ready on port ${port}!`);
       if (backendCheckInterval) {
         clearInterval(backendCheckInterval);
@@ -1051,13 +1090,15 @@ function checkBackendReady(port, callback, maxAttempts = 60) {
     if (attempts < maxAttempts) {
       console.log(`[ELECTRON] Backend service not ready yet on port ${port}... (attempt ${attempts}/${maxAttempts})`);
     } else {
+      settled = true;
       console.error(`[ELECTRON] Backend service failed to start after ${maxAttempts} attempts`);
       if (backendCheckInterval) {
         clearInterval(backendCheckInterval);
         backendCheckInterval = null;
       }
-      console.error('[ELECTRON] Exiting application due to backend startup failure');
-      app.quit();
+      // Do not quit: a first launch or an antivirus scan can take longer than
+      // this. The caller keeps the splash window and hands over to
+      // startBackendMonitoring, which opens the window once the backend answers.
       callback(false);
     }
   };
@@ -1213,6 +1254,9 @@ async function spawnBackendService() {
         PYTHONUNBUFFERED: '1',
         PYTHONDONTWRITEBYTECODE: '1',
         PYTHONNOUSERSITE: '1',
+        // The service answers browser pages only from the renderer's origin:
+        // narrow its default 3000-3099 to the port Next.js got.
+        TL_RENDERER_PORTS: process.env.TL_RENDERER_PORTS || String(getNextjsPort()),
         // TL_SERVICE_ROOT is NOT set here: the packaged service is launched with
         // `--env desktop --service-root <userData>` below. .env.desktop supplies
         // the static desktop config; the per-user storage root has to come from

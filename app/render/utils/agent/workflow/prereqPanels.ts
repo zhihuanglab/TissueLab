@@ -203,6 +203,10 @@ export async function augmentPanelsWithPrereqs(
 
   const synthByType = new Map<string, WorkflowPanel>()
   const prereqDeps: Record<string, string[]> = {}
+  // Synthesized step at the top of a node's chain → that node. It takes over the
+  // node's graph predecessors: CellposeSAM → NuClass becomes CellposeSAM →
+  // CellCast → NuClass, so CellCast reuses CellposeSAM's cells.
+  const chainTopFor = new Map<string, string>()
   const addPrereqDep = (child: string, on: string) => {
     if (!prereqDeps[child]) prereqDeps[child] = []
     if (!prereqDeps[child].includes(on)) prereqDeps[child].push(on)
@@ -236,34 +240,41 @@ export async function augmentPanelsWithPrereqs(
       }
       cur = pType
     }
+    if (lastRunning !== childType && !chainTopFor.has(lastRunning)) chainTopFor.set(lastRunning, childType)
   }
 
   if (synthByType.size === 0) return { panelsToRun: basePanels, taskDeps: baseTaskDeps }
 
-  const types = Array.from(synthByType.keys())
-  const placed = new Set<string>()
-  const orderedSynth: WorkflowPanel[] = []
-  let guard = 0
-  while (placed.size < types.length && guard++ < 1000) {
-    for (const t of types) {
-      if (placed.has(t)) continue
-      const need = (prereqDeps[t] || []).filter((d) => synthByType.has(d) && !placed.has(d))
-      if (need.length === 0) {
-        orderedSynth.push(synthByType.get(t)!)
-        placed.add(t)
-      }
-    }
-  }
-  for (const t of types) if (!placed.has(t)) orderedSynth.push(synthByType.get(t)!)
+  const panels = [...synthByType.values(), ...basePanels]
+  if (!baseTaskDeps) return { panelsToRun: orderPanelsByDeps(panels, prereqDeps), taskDeps: baseTaskDeps }
 
-  let taskDeps = baseTaskDeps
-  if (baseTaskDeps) {
-    const merged: Record<string, string[]> = { ...baseTaskDeps }
-    for (const t of types) if (!merged[t]) merged[t] = []
-    for (const [k, v] of Object.entries(prereqDeps)) {
-      merged[k] = Array.from(new Set([...(merged[k] || []), ...v]))
-    }
-    taskDeps = merged
+  const merged: Record<string, string[]> = { ...baseTaskDeps }
+  for (const t of synthByType.keys()) if (!merged[t]) merged[t] = []
+  for (const [k, v] of Object.entries(prereqDeps)) {
+    merged[k] = Array.from(new Set([...(merged[k] || []), ...v]))
   }
-  return { panelsToRun: [...orderedSynth, ...basePanels], taskDeps }
+  for (const [top, child] of chainTopFor) {
+    const inherited = (baseTaskDeps[child] || []).filter((d) => !synthByType.has(d))
+    merged[top] = Array.from(new Set([...(merged[top] || []), ...inherited]))
+  }
+  return { panelsToRun: orderPanelsByDeps(panels, merged), taskDeps: merged }
+}
+
+/** Stable dependency order: a step comes after every step it depends on
+ *  (steps are numbered in this order). Cycles keep their given order. */
+function orderPanelsByDeps(panels: WorkflowPanel[], deps: Record<string, string[]>): WorkflowPanel[] {
+  const types = new Set(panels.map((p) => p.type))
+  const placedTypes = new Set<string>()
+  const remaining = [...panels]
+  const out: WorkflowPanel[] = []
+  while (remaining.length > 0) {
+    const idx = remaining.findIndex((p) =>
+      (deps[p.type] || []).every((d) => d === p.type || !types.has(d) || placedTypes.has(d)),
+    )
+    const [next] = remaining.splice(idx === -1 ? 0 : idx, 1)
+    out.push(next)
+    // A type is placed once its last panel is (duplicates are deduped server-side).
+    if (!remaining.some((p) => p.type === next.type)) placedTypes.add(next.type)
+  }
+  return out
 }

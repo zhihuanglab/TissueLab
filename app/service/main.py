@@ -31,12 +31,17 @@ except Exception:
 # put the full build first (TL_VIPS_DIR, vendor/, or PATH - see
 # app/core/libvips.py). Must run before pyvips is imported (app.services.load).
 from app.core.libvips import configure as _configure_libvips
-_configure_libvips()
+if _configure_libvips() is None and sys.platform in ("win32", "darwin") and not getattr(sys, "frozen", False):
+    # Without it pyvips fails to import with a bare "cannot load library" error.
+    sys.exit(
+        "libvips not found. Windows: run `python scripts/fetch_libvips.py` in app/service; "
+        "macOS: `brew install vips`. Or set TL_VIPS_DIR to an unpacked libvips (README, Quick start)."
+    )
 
 from fastapi import FastAPI
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
-from fastapi.middleware.cors import CORSMiddleware
+from app.middlewares.origin_guard import LocalOriginCORSMiddleware, OriginGuardMiddleware
 from contextlib import asynccontextmanager
 import argparse
 from app.api.tasks import tasks_router
@@ -257,10 +262,10 @@ app = FastAPI(
 )
 
 
-# CORS
+# CORS: only the origins OriginGuardMiddleware admits (the renderer, see
+# app/middlewares/origin_guard.py) get CORS headers.
 app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
+    LocalOriginCORSMiddleware,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -273,6 +278,8 @@ app.add_middleware(
 # middlewares
 app.middleware("http")(logging_middleware)
 app.middleware("http")(auth_middleware)
+# Added last, so it runs first: refuses other sites' pages before anything else.
+app.add_middleware(OriginGuardMiddleware)
 app.add_exception_handler(StarletteHTTPException, error_handler)
 
 
@@ -378,6 +385,9 @@ if __name__ == "__main__":
     port, mode = _resolve_port(args)
     host = args.host or _settings.HOST
     loopback = host in ("127.0.0.1", "localhost", "::1")
+    # The Host check against DNS rebinding only holds while nothing else can
+    # reach the port (see app/middlewares/origin_guard.py).
+    os.environ["TL_LOOPBACK_ONLY"] = "1" if loopback else "0"
 
     print("================= Startup Diagnostics =================")
     print(f" cwd: {os.getcwd()}")

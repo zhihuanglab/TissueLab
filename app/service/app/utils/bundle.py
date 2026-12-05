@@ -5,7 +5,9 @@ import platform as _platform
 from datetime import timedelta, datetime
 import asyncio
 import hashlib
+import ssl
 import tarfile
+import urllib.error
 import urllib.request
 import shutil
 import threading
@@ -48,6 +50,34 @@ def _bundle_base_url() -> str:
     return (settings.TL_BUNDLE_BASE_URL or "").rstrip("/")
 
 
+def _https_context() -> ssl.SSLContext:
+    """Verify HTTPS against certifi's CA bundle.
+
+    The packaged backend's OpenSSL looks for CA files at the build machine's
+    paths, finds none, and every fetch fails certificate verification.
+    """
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
+
+
+def bundle_downloadable(url: str, timeout: float = 5) -> Optional[bool]:
+    """False when the host says the archive is missing or not public.
+
+    None when the host could not be asked; the download then gets its chance.
+    """
+    try:
+        req = urllib.request.Request(url, method="HEAD")
+        with urllib.request.urlopen(req, timeout=timeout, context=_https_context()):
+            return True
+    except urllib.error.HTTPError as e:
+        return False if e.code in (401, 403, 404, 410) else None
+    except Exception:
+        return None
+
+
 def load_catalog() -> Dict[str, Any]:
     """Load the bundles catalog from ``{TL_BUNDLE_BASE_URL}/bundles/catalog.json``.
 
@@ -60,7 +90,9 @@ def load_catalog() -> Dict[str, Any]:
         _logging.getLogger(__name__).warning("[bundles.catalog] TL_BUNDLE_BASE_URL not set")
         return {"bundles": []}
     try:
-        with urllib.request.urlopen(f"{base}/bundles/catalog.json", timeout=5) as resp:
+        with urllib.request.urlopen(
+            f"{base}/bundles/catalog.json", timeout=5, context=_https_context()
+        ) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="ignore"))
             if isinstance(data, dict) and isinstance(data.get("bundles"), list):
                 return {"bundles": data.get("bundles")}
@@ -244,7 +276,7 @@ def _ensure_dirs():
 def _download_with_progress(url: str, target_path: str, install_id: str) -> Dict[str, Any]:
     """Stream download to target_path and update progress in _install_states."""
     req = urllib.request.Request(url, method="GET")
-    with urllib.request.urlopen(req) as resp, open(target_path, "wb") as out:
+    with urllib.request.urlopen(req, context=_https_context()) as resp, open(target_path, "wb") as out:
         total = int(resp.headers.get("Content-Length") or 0)
         received = 0
         chunk_size = 4 * 1024 * 1024

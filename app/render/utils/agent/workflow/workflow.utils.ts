@@ -9,7 +9,8 @@ import {
 } from "@/store/slices/chat/workflowSlice";
 import { AppDispatch, store } from "@/store";
 import eventBus from "@/utils/common/eventBus";
-import { parseOvrClassifierPaths } from "@/utils/agent/workflow/panelContent";
+import { parseOvrClassifierPaths, withoutUnmarkedLoadedSaves, type OvrMarkedClass } from "@/utils/agent/workflow/panelContent";
+import { isNegativeControl } from "@/utils/agent/patchClassification.utils";
 
 /**
  * Resets workflow state and closes SSE connection before starting a new workflow.
@@ -119,6 +120,40 @@ export function peekNucleiClassOperations(): PendingClassOperations | null {
 
 export function peekPatchClassOperations(): PendingClassOperations | null {
   return normalizePendingClassOperations(patchOpsProvider?.() ?? null);
+}
+
+/**
+ * Which of the slide's listed tissue types stay when the server's patch
+ * classifications do not list them. The server lists the last result's types
+ * and a run lists every type marked "is X", so a type it leaves out stays only
+ * while it is still the user's: added in the panel and not yet sent with a run
+ * (its queued add, renames followed), or used by a "not X" mark. An earlier
+ * result's unmarked types (a Breast type after a Colon run) go.
+ */
+export function keepsUnlistedPatchClass(
+  negativeCounts: Record<string, number>,
+  ops?: PendingClassOperations | null,
+): (name: string) => boolean {
+  if (ops === undefined) {
+    // The queued adds live in the Patch panel. With it closed they cannot be
+    // read, and a type added there may already have "is X" marks the server
+    // does not report: keep the slide's local types rather than lose one.
+    if (!patchOpsProvider) return () => true;
+    ops = peekPatchClassOperations();
+  }
+  const added = new Set((ops?.adds ?? []).map((op) => op.name));
+  // A queued add renamed in the panel before a run is still that add.
+  for (let grew = added.size > 0; grew; ) {
+    grew = false;
+    for (const { from, to } of ops?.renames ?? []) {
+      if (added.has(from) && !added.has(to)) {
+        added.add(to);
+        grew = true;
+      }
+    }
+  }
+  return (name: string) =>
+    isNegativeControl(name) || (negativeCounts[name] ?? 0) > 0 || added.has(name);
 }
 
 export function clearNucleiClassOperations(): void {
@@ -244,6 +279,10 @@ export type ClassifierSaveInjectOptions = {
   saveClassifierPath?: string | null;
   /** When false, force-clear save_classifier_path (matches Redux updateClassifier). */
   updateClassifier?: boolean;
+  /** One-vs-rest: the slide's types with their counted marks. A loaded type
+   *  with none gets no save destination (see withoutUnmarkedLoadedSaves). Omit
+   *  when the counts may not show a mark just made. Not applied to `ovrSavePaths`. */
+  ovrClassMarks?: ReadonlyArray<OvrMarkedClass> | null;
 };
 
 export function injectClassifierSaveIntoPayload(
@@ -281,6 +320,22 @@ export function injectClassifierSaveIntoPayload(
       } else if (input && input.classifier_mode !== "one-vs-rest" && !input.save_classifier_path && input.classifier_path) {
         input.save_classifier_path = input.classifier_path;
       }
+    }
+  }
+
+  // Learn only the types this slide marks: a loaded type with no marks keeps
+  // its file as it is. A Save just made names its own files and is left alone.
+  const marks = options.ovrClassMarks;
+  if (marks && !(ovr && Object.keys(ovr).length > 0)) {
+    for (const key of Object.keys(payload)) {
+      const input = key.startsWith("step") ? payload[key]?.input : undefined;
+      if (input?.classifier_mode !== "one-vs-rest") continue;
+      const save = parseOvrClassifierPaths(input.save_classifier_paths);
+      if (!save) continue;
+      const kept = withoutUnmarkedLoadedSaves(save, input.classifier_paths, marks);
+      if (kept === save) continue;
+      if (kept) input.save_classifier_paths = kept;
+      else delete input.save_classifier_paths;
     }
   }
 
