@@ -121,6 +121,15 @@ export function hasPatchEmbeddingsFor(structure: ZarrStructure | undefined, embe
 /** StarDist / CellCast / InstanSeg all write the 768-d NuClass-space embeddings. */
 const NUCLASS_SPACE_SEG_NODES = new Set(["CellCast", "StarDist", "InstanSegNode"])
 
+/** Whether the graph already has a node writing what `pType` would: StarDist
+ *  before NuClass does CellCast's job, so CellCast is not added (and need not
+ *  be installed). */
+function graphCoversPrereq(pType: string, presentTypes: Set<string>): boolean {
+  if (presentTypes.has(pType)) return true
+  if (!NUCLASS_SPACE_SEG_NODES.has(pType)) return false
+  return Array.from(NUCLASS_SPACE_SEG_NODES).some((t) => presentTypes.has(t))
+}
+
 function synthesizeDefaultPanelByKey(panelKey: string): WorkflowPanel | null {
   const cfg = panelMap[panelKey]
   if (!cfg) return null
@@ -222,7 +231,7 @@ export async function augmentPanelsWithPrereqs(
       if (!parent || walked.has(parent.parentType)) break
       walked.add(parent.parentType)
       const pType = parent.parentType
-      if (presentTypes.has(pType)) break
+      if (graphCoversPrereq(pType, presentTypes)) break
       const outGroup = PREREQ_OUTPUT_GROUP[pType]
       const outExists = !!(outGroup && outputGroupHasData(outGroup, pType))
       if (!outExists) {
