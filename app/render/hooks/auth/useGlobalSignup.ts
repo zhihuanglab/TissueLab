@@ -11,7 +11,7 @@ import {
   User,
   onAuthStateChanged,
 } from 'firebase/auth';
-import { app } from '../../config/firebase.config';
+import { app, isFirebaseConfigured } from '../../config/firebase.config';
 import { useUserInfo } from '../../contexts/UserInfoProvider';
 import { useCallback, useEffect, useState } from 'react';
 import {
@@ -158,8 +158,16 @@ const useGlobalSignup = ({
     return typeof window !== 'undefined' && window.electron !== undefined;
   };
 
+  /** A build without the Firebase client cannot sign anyone in: say so. */
+  const signInUnavailable = () => {
+    if (isFirebaseConfigured) return false;
+    toast.error('Sign-in is not set up in this build. Local slides and models still work.');
+    return true;
+  };
+
   // one-tap login
   const oneClickLogin = async () => {
+    if (signInUnavailable()) return;
     // In Electron, one-tap doesn't make sense, just use normal login
     if (isElectron()) {
       return loginViaGoogle();
@@ -186,6 +194,7 @@ const useGlobalSignup = ({
 
   // Google signup or login - Browser-based in Electron, popup in web
   const loginViaGoogle = async () => {
+    if (signInUnavailable()) return;
     const auth = getAuth(app);
     
     // Electron: Use system browser OAuth flow
@@ -303,6 +312,7 @@ const useGlobalSignup = ({
   // UPenn SSO (SAML through Firebase / GCIP). Web only — the SAML browser
   // redirect flow needs a real browser popup; desktop is out of scope.
   const loginViaUPenn = async () => {
+    if (signInUnavailable()) return;
     if (isElectron()) {
       toast.error('UPenn sign-in is available on the web app only.');
       return;
@@ -342,6 +352,7 @@ const useGlobalSignup = ({
     loginViaGoogle,
     loginViaUPenn,
     oneClickLogin,
+    signInUnavailable,
     // Email login APIs removed
   };
 };

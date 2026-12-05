@@ -76,6 +76,7 @@ const GlobalSignupModal = ({
   const {
     loginViaGoogle,
     loginViaUPenn,
+    signInUnavailable,
   } = useGlobalSignup({
     setModalVisible: setSignupModalOpen,
     signupSuccess: signupModalContext?.signupSuccess,
@@ -129,7 +130,7 @@ const GlobalSignupModal = ({
   };
 
   const handleSendCode = async () => {
-    if (isEmailPending) return;
+    if (isEmailPending || signInUnavailable()) return;
     try {
       setIsEmailPending(true);
       
