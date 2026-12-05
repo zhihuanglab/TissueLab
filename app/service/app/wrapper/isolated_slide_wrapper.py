@@ -156,28 +156,30 @@ class _FastSlideReader:
         return self.read_region_vips(level, 0, 0, *self.level_dimensions[level])
 
     def read_associated_vips(self, name):
-        import pyvips
-        array = self._slide.associated_images[self._associated_keys.get(name, name)].numpy()
-        if array.dtype == np.uint16:
-            # CZI's SlidePreview is 16 bits per sample; scale as the tile path does.
-            array = (array >> 8).astype(np.uint8)
-        if array.ndim == 2:
-            array = array[..., None]
-        array = np.ascontiguousarray(array)
-        return pyvips.Image.new_from_memory(array.tobytes(), array.shape[1], array.shape[0], array.shape[2], 'uchar')
+        return _uchar_image(self._slide.associated_images[self._associated_keys.get(name, name)].numpy())
 
     def read_region_vips(self, level, x, y, w, h):
-        import pyvips
         if w * h * 4 > 128 * 1024 * 1024:
             raise ValueError('Fastslide region too large; use a coarser pyramid level')
-        array = self._slide.read_region((x, y), level=self._levels[level], size=(w, h)).numpy()
-        if array.dtype != np.uint8 or array.ndim != 3:
-            raise ValueError('Unsupported fastslide pixel type')
-        return pyvips.Image.new_from_memory(array.tobytes(), array.shape[1], array.shape[0], array.shape[2], 'uchar')
+        return _uchar_image(self._slide.read_region((x, y), level=self._levels[level], size=(w, h)).numpy())
 
     def close(self):
         self._slide.close()
 
+
+def _uchar_image(array):
+    """A fastslide pixel array as an 8-bit vips image. Some CZI files (Zeiss's
+    SlidePreview samples, brightfield scans saved as Bgr48) are 16 bits per
+    sample: keep the high byte."""
+    import pyvips
+    if array.dtype == np.uint16:
+        array = (array >> 8).astype(np.uint8)
+    if array.ndim == 2:
+        array = array[..., None]
+    if array.dtype != np.uint8 or array.ndim != 3:
+        raise ValueError(f'Unsupported fastslide pixel type {array.dtype} {array.shape}')
+    array = np.ascontiguousarray(array)
+    return pyvips.Image.new_from_memory(array.tobytes(), array.shape[1], array.shape[0], array.shape[2], 'uchar')
 
 def _worker_main(connection, path, backend, concurrency):
     # This affects only the child; pyvips may already be imported by spawn's

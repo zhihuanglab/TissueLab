@@ -36,6 +36,7 @@ from app.config.zarr_compat import (
     is_zarr_store_path,
 )
 from app.config import zarr_compat as _zc
+from app.services import mask_overview
 
 # Cross-platform file locking imports
 try:
@@ -384,7 +385,10 @@ def query_viewport(handler: "SegmentationHandler",
 
     # Use handler's already loaded data instead of reading from file
     if handler.centroids is None or len(handler.centroids) == 0:
-        raise ValueError("Centroids data not loaded in handler")
+        raise ValueError(
+            "This slide has no segmented cells yet. Run Cell Segmentation on it first, "
+            "then mark nuclei."
+        )
 
     centroids_arr = np.asarray(handler.centroids)
     total_centroids = len(centroids_arr)
@@ -648,21 +652,29 @@ def get_segmentation_mask(handler: Optional["SegmentationHandler"],
                 tissue_class = "" if sub == "default" else sub
             if mask_dataset is None:
                 return {"success": False, "error": "Mask dataset not found in Tissue-Segmentation/masks"}
+            # The response spans the requested box, in RAW (level-0) coordinates,
+            # with its origin clipped to >= 0: the offset the binary header can
+            # carry ('<I'), and what MaskOverlay sends anyway. MaskOverlay
+            # stretches the bitmap over the box it requested (X-Mask-Region-Size
+            # is not in CORS expose_headers, so the browser falls back to the
+            # requested size), so the bitmap has to span exactly that box, with
+            # zeros past the slide's edge.
+            box_x0, box_y0 = max(0, int(x1)), max(0, int(y1))
+            box_w, box_h = max(1, int(x2) - box_x0), max(1, int(y2) - box_y0)
             # Masks derived from patch classification (services/patch_masks.py)
             # are stored on the patch grid: one cell per `scale` level-0 pixels,
-            # offset by `origin`. Everything below works in the mask's own
-            # units, so bring the viewport into grid space here and scale the
-            # sizes back on the way out. VISTA masks have scale 1, origin 0.
-            raw_x1, raw_y1 = x1, y1
+            # offset by `origin`. Sampling below works in the mask's own units,
+            # so the box is brought into grid space here (fractional, and it may
+            # start before the grid); the response stays in RAW units. VISTA
+            # masks have scale 1, origin 0.
             grid_scale, (grid_ox, grid_oy) = mask_grid_transform(masks_group[sub])
-            if grid_scale != 1 or grid_ox or grid_oy:
-                x1 = (x1 - grid_ox) / grid_scale
-                y1 = (y1 - grid_oy) / grid_scale
-                x2 = (x2 - grid_ox) / grid_scale
-                y2 = (y2 - grid_oy) / grid_scale
+            gx0 = (box_x0 - grid_ox) / grid_scale
+            gy0 = (box_y0 - grid_oy) / grid_scale
+            gw = box_w / grid_scale
+            gh = box_h / grid_scale
             # Note: overlay color is resolved on the frontend from the shared patch
             # classification color map (by tissue_class), so no color is returned here.
-            
+
             step_elapsed = time.time() - step_start
 
             # Step 4: Get full mask shape
@@ -673,207 +685,113 @@ def get_segmentation_mask(handler: Optional["SegmentationHandler"],
             mask_height, mask_width = mask_shape
             step_elapsed = time.time() - step_start
 
-            # Step 5: Calculate coordinates and optimize reading strategy
+            # Step 5: Sampling. Every output pixel takes one mask cell, so the
+            # mask is sampled once, at the target resolution, and placed on the
+            # box (no second resize).
             step_start = time.time()
-            # Store original requested viewport size (before clipping)
-            requested_width = int(x2 - x1)
-            requested_height = int(y2 - y1)
-            
-            # Clip coordinates to mask bounds for reading
-            mask_x0 = max(0, min(int(x1), mask_width))
-            mask_y0 = max(0, min(int(y1), mask_height))
-            mask_x1 = max(0, min(int(x2), mask_width))
-            mask_y1 = max(0, min(int(y2), mask_height))
-            
-            # Ensure valid range for reading
-            if mask_x1 <= mask_x0:
-                mask_x1 = mask_x0 + 1
-            if mask_y1 <= mask_y0:
-                mask_y1 = mask_y0 + 1
-            
-            actual_width = mask_x1 - mask_x0
-            actual_height = mask_y1 - mask_y0
-            
-            # OPTIMIZATION: If target dimensions are provided, calculate stride to read downsampled data directly
-            # This dramatically reduces I/O and memory usage (e.g., from 1.17B pixels to 776K pixels)
+            has_target = (target_width is not None and target_height is not None
+                          and target_width > 0 and target_height > 0)
             use_stride_reading = False
             stride_x = 1
             stride_y = 1
-            read_x0 = mask_x0
-            read_y0 = mask_y0
-            read_x1 = mask_x1
-            read_y1 = mask_y1
-            
-            if target_width is not None and target_height is not None and target_width > 0 and target_height > 0:
-                # Calculate aspect ratios
-                requested_aspect = requested_width / requested_height if requested_height > 0 else 1.0
-                target_aspect = target_width / target_height if target_height > 0 else 1.0
-                
-                # Calculate target dimensions maintaining viewport aspect ratio
-                if requested_aspect > target_aspect:
-                    # Viewport is wider - fit to target width
+            if has_target:
+                # Target dimensions with the box's aspect ratio.
+                box_aspect = gw / gh
+                if box_aspect > target_width / target_height:
                     final_target_width = target_width
-                    final_target_height = int(target_width / requested_aspect)
+                    final_target_height = int(target_width / box_aspect)
                 else:
-                    # Viewport is taller - fit to target height
                     final_target_height = target_height
-                    final_target_width = int(target_height * requested_aspect)
-                
-                # Calculate stride based on actual read size vs target size
-                # Add 20% buffer to ensure we don't lose edge information
-                if actual_width > final_target_width * 1.2:
-                    stride_x = max(1, int(actual_width / (final_target_width * 1.2)))
+                    final_target_width = int(target_height * box_aspect)
+                final_target_width = max(1, final_target_width)
+                final_target_height = max(1, final_target_height)
+                # The largest whole stride that still gives at least one sample
+                # per target pixel, sized on the box (which includes any part past
+                # the slide edge). The result is 1-2x the target on each side and
+                # is sent as read, with no resize.
+                if gw >= 2 * final_target_width:
+                    stride_x = int(gw // final_target_width)
                     use_stride_reading = True
-                if actual_height > final_target_height * 1.2:
-                    stride_y = max(1, int(actual_height / (final_target_height * 1.2)))
+                if gh >= 2 * final_target_height:
+                    stride_y = int(gh // final_target_height)
                     use_stride_reading = True
 
-            # Update actual_mask_width/height to reflect what will be read
-            actual_mask_width = read_x1 - read_x0
-            actual_mask_height = read_y1 - read_y0
-            step_elapsed = time.time() - step_start
-
-            # Step 6: Read mask data from Zarr (optimized with stride if applicable)
-            step_start = time.time()
             if use_stride_reading:
-                # Use stride reading to directly read downsampled data
-                # This reduces I/O by ~1500x in typical cases
-                mask_subset = mask_dataset[read_y0:read_y1:stride_y, read_x0:read_x1:stride_x]
-                # Update actual dimensions to reflect stride reading
-                actual_width = mask_subset.shape[1]
-                actual_height = mask_subset.shape[0]
-                actual_mask_width = actual_width * stride_x
-                actual_mask_height = actual_height * stride_y
+                # Output pixel j samples cell floor(g0) + j * stride: a strided
+                # read, rounded up so the last column read is kept.
+                out_w = max(1, math.ceil(gw / stride_x))
+                out_h = max(1, math.ceil(gh / stride_y))
+                cols = math.floor(gx0) + np.arange(out_w, dtype=np.int64) * stride_x
+                rows = math.floor(gy0) + np.arange(out_h, dtype=np.int64) * stride_y
             else:
-                # Read full resolution (for cases without target dimensions or when stride not beneficial)
-                mask_subset = mask_dataset[read_y0:read_y1, read_x0:read_x1]
-                actual_mask_width = actual_width
-                actual_mask_height = actual_height
+                # Under 2 cells per target pixel (or no target): read at full
+                # resolution and fit it to the target with nearest neighbour,
+                # down as well as up (a zoomed-in view is upscaled so its edges
+                # stay crisp under the overlay's image smoothing; one between 1x
+                # and 2x is not sent at up to 4x the target's pixels). Output
+                # pixel j samples cell floor(g0 + j * g / n), as cv2's
+                # INTER_NEAREST resize of the box would.
+                out_w = max(1, math.ceil(gw))
+                out_h = max(1, math.ceil(gh))
+                if has_target:
+                    scale = min(target_width / gw, target_height / gh)
+                    fit_w, fit_h = max(1, round(gw * scale)), max(1, round(gh * scale))
+                    if abs(fit_w - out_w) > 2 or abs(fit_h - out_h) > 2:
+                        out_w, out_h = fit_w, fit_h
+                cols = np.floor(gx0 + np.arange(out_w, dtype=np.float64) * gw / out_w).astype(np.int64)
+                rows = np.floor(gy0 + np.arange(out_h, dtype=np.float64) * gh / out_h).astype(np.int64)
+
+            # Output pixels whose cell lies on the mask: a contiguous run per
+            # axis (the indices only increase). None for a view off the slide.
+            col_a, col_b = np.searchsorted(cols, [0, mask_width])
+            row_a, row_b = np.searchsorted(rows, [0, mask_height])
+            in_view = col_b > col_a and row_b > row_a
+            if in_view:
+                read_x0, read_x1 = int(cols[col_a]), int(cols[col_b - 1]) + 1
+                read_y0, read_y1 = int(rows[row_a]), int(rows[row_b - 1]) + 1
             step_elapsed = time.time() - step_start
 
-            # Update actual dimensions to reflect what was actually read
-            # Note: If stride reading was used, actual_width/height reflect the downsampled size
-            if not use_stride_reading:
-                actual_width = mask_subset.shape[1]
-                actual_height = mask_subset.shape[0]
-                # Ensure actual_mask_width/height are set correctly (represent original size)
-                actual_mask_width = read_x1 - read_x0
-                actual_mask_height = read_y1 - read_y0
-            
-            # If viewport exceeded image bounds, pad with zeros to match requested size
-            # region_size should be the actual mask data size (before padding, before downsampling)
-            # This ensures frontend calculates correct size even when viewport exceeds bounds
-            # Note: If stride reading was used, we need to scale requested size to match stride resolution
-            if use_stride_reading:
-                # Scale requested size to match stride resolution
-                scaled_requested_width = requested_width // stride_x
-                scaled_requested_height = requested_height // stride_y
-                scaled_actual_mask_width = actual_mask_width // stride_x
-                scaled_actual_mask_height = actual_mask_height // stride_y
-            else:
-                scaled_requested_width = requested_width
-                scaled_requested_height = requested_height
-                scaled_actual_mask_width = actual_mask_width
-                scaled_actual_mask_height = actual_mask_height
-            
-            # Step 7: Padding (if needed)
+            # Step 6: Read the cells on the mask.
             step_start = time.time()
-            if scaled_requested_width != actual_width or scaled_requested_height != actual_height:
-                # Create full-size array filled with zeros (use scaled size if stride reading)
-                padded_mask = np.zeros((scaled_requested_height, scaled_requested_width), dtype=mask_subset.dtype)
-                
-                # Calculate offset where the read data should be placed in the padded array
-                # mask_x0 is clipped to [0, mask_width], so:
-                # - If x1 < 0: mask_x0 = 0, offset_x = 0 - x1 > 0 (positive)
-                # - If 0 <= x1 <= mask_width: mask_x0 = x1, offset_x = x1 - x1 = 0
-                # - If x1 > mask_width: mask_x0 = mask_width, offset_x = mask_width - x1 < 0 (negative)
-                # So offset_x can be negative when viewport exceeds right/bottom bounds, need to clip to 0
-                if use_stride_reading:
-                    # Scale offsets to match stride resolution
-                    offset_x = (mask_x0 - int(x1)) // stride_x
-                    offset_y = (mask_y0 - int(y1)) // stride_y
+            if not in_view:
+                mask_subset = None
+            elif use_stride_reading:
+                # A strided zarr read still decompresses every chunk it touches,
+                # so a zoomed-out view is answered from the mask's cached
+                # low-resolution copy (mask_overview) instead of the store.
+                cached = None
+                if mask_overview.covers(mask_shape, stride_x, stride_y):
+                    cached = mask_overview.get_overview(
+                        file_path, sub, mask_dataset,
+                        build=mask_overview.worth_building(
+                            mask_shape, read_y1 - read_y0, read_x1 - read_x0),
+                        prewarm_siblings=True,
+                    )
+                if cached is not None:
+                    ov_stride, overview = cached
+                    mask_subset = mask_overview.sample(
+                        overview, ov_stride,
+                        read_y0, read_y1, stride_y, read_x0, read_x1, stride_x,
+                    )
                 else:
-                    offset_x = mask_x0 - int(x1)
-                    offset_y = mask_y0 - int(y1)
-                
-                # Clip offsets to valid range (non-negative)
-                offset_x = max(0, offset_x)
-                offset_y = max(0, offset_y)
-                
-                # Calculate how much data we can actually place (may be less if viewport was partially outside)
-                place_width = min(actual_width, scaled_requested_width - offset_x)
-                place_height = min(actual_height, scaled_requested_height - offset_y)
-                
-                # Place the read data into the padded array
-                if place_width > 0 and place_height > 0:
-                    padded_mask[offset_y:offset_y+place_height, offset_x:offset_x+place_width] = mask_subset[:place_height, :place_width]
-                
-                mask_subset = padded_mask
-            step_elapsed = time.time() - step_start
-
-            # Step 8: Convert to binary (ensure uint8)
-            step_start = time.time()
-            if mask_subset.dtype != np.uint8:
-                mask_subset = (mask_subset > 0).astype(np.uint8) * 255
+                    mask_subset = mask_dataset[read_y0:read_y1:stride_y, read_x0:read_x1:stride_x]
             else:
-                # Ensure binary: 0 or 255
-                mask_subset = (mask_subset > 0).astype(np.uint8) * 255
+                mask_subset = np.asarray(mask_dataset[read_y0:read_y1, read_x0:read_x1])
+                rel_rows = rows[row_a:row_b] - read_y0
+                rel_cols = cols[col_a:col_b] - read_x0
+                if rel_rows.size != mask_subset.shape[0]:
+                    mask_subset = mask_subset[rel_rows]
+                if rel_cols.size != mask_subset.shape[1]:
+                    mask_subset = mask_subset[:, rel_cols]
             step_elapsed = time.time() - step_start
 
-            # Step 9: Downsample if target dimensions are provided
+            # Step 7: Place the cells on the box (zeros past the slide's edge)
+            # and convert to binary uint8 (0 / 255).
             step_start = time.time()
-            # Maintain aspect ratio of the requested viewport region (now mask_subset matches requested size)
-            # mask_subset now has the requested size (may be padded with zeros)
-            viewport_height, viewport_width = mask_subset.shape
-            final_height = viewport_height
-            final_width = viewport_width
-            
-            # Calculate downsampling scale for actual mask data (if padding occurred)
-            # This is needed to calculate the actual mask data size after downsampling
-            downscale_x = 1.0
-            downscale_y = 1.0
-            
-            if target_width is not None and target_height is not None and target_width > 0 and target_height > 0:
-                # Calculate aspect ratios
-                viewport_aspect = viewport_width / viewport_height if viewport_height > 0 else 1.0
-                target_aspect = target_width / target_height if target_height > 0 else 1.0
-                
-                # Calculate target dimensions maintaining viewport aspect ratio
-                if viewport_aspect > target_aspect:
-                    # Viewport is wider - fit to target width
-                    final_width = target_width
-                    final_height = int(target_width / viewport_aspect)
-                else:
-                    # Viewport is taller - fit to target height
-                    final_height = target_height
-                    final_width = int(target_height * viewport_aspect)
-                
-                # Only resize if current size is significantly different from target
-                # (If stride reading was used, we may already be close to target size)
-                if abs(viewport_width - final_width) > 2 or abs(viewport_height - final_height) > 2:
-                    # Calculate downsampling scale
-                    # Use actual mask data size if padding occurred, otherwise use viewport size
-                    # This ensures correct scale calculation even when viewport exceeds bounds
-                    if use_stride_reading:
-                        # If stride reading was used, actual_mask_width/height represent original size
-                        # Scale them to match current viewport resolution
-                        effective_mask_width = actual_mask_width if actual_mask_width > 0 else (viewport_width * stride_x)
-                        effective_mask_height = actual_mask_height if actual_mask_height > 0 else (viewport_height * stride_y)
-                        downscale_x = effective_mask_width / final_width
-                        downscale_y = effective_mask_height / final_height
-                    elif scaled_requested_width != actual_mask_width or scaled_requested_height != actual_mask_height:
-                        # Padding occurred, use actual mask data size for scale calculation
-                        effective_mask_width = actual_mask_width if actual_mask_width > 0 else viewport_width
-                        effective_mask_height = actual_mask_height if actual_mask_height > 0 else viewport_height
-                        downscale_x = effective_mask_width / final_width
-                        downscale_y = effective_mask_height / final_height
-                    else:
-                        # No padding, use viewport size
-                        downscale_x = viewport_width / final_width
-                        downscale_y = viewport_height / final_height
-                    
-                    # Nearest neighbour keeps the mask binary; cv2 takes (width, height)
-                    mask_subset = cv2.resize(mask_subset, (final_width, final_height), interpolation=cv2.INTER_NEAREST)
+            padded_mask = np.zeros((out_h, out_w), dtype=np.uint8)
+            if mask_subset is not None:
+                padded_mask[row_a:row_b, col_a:col_b] = np.asarray(mask_subset) > 0
+            mask_subset = padded_mask * np.uint8(255)
             step_elapsed = time.time() - step_start
 
             # Step 10: Resolve the DISPLAY name for the mask Step 3 actually
@@ -896,12 +814,13 @@ def get_segmentation_mask(handler: Optional["SegmentationHandler"],
             result = {
                 "success": True,
                 "data": mask_subset.tobytes(),
-                "shape": [final_height, final_width],
+                "shape": [int(mask_subset.shape[0]), int(mask_subset.shape[1])],
                 "dtype": "uint8",
-                "offset": [int(raw_x1), int(raw_y1)],  # Original requested offset in RAW coordinates (may be negative)
+                # The box `data` spans, in RAW coordinates (Step 3): the requested
+                # box, its origin clipped to >= 0.
+                "offset": [box_x0, box_y0],
                 "full_shape": [mask_height * grid_scale + grid_oy, mask_width * grid_scale + grid_ox],
-                # Actual mask data size in RAW coordinates (before padding, before downsampling)
-                "region_size": [actual_mask_width * grid_scale, actual_mask_height * grid_scale]
+                "region_size": [box_w, box_h]
             }
             
             if tissue_class and tissue_class != 'default':
@@ -2422,6 +2341,16 @@ class SegmentationHandler:
         return np.flatnonzero(mask)
 
     def __init__(self, zarr_file_path=None):
+        # Held by every load_file and by the whole-slide counts: a load replaces
+        # class_name and class_id in steps, and a count taken in between pairs
+        # the new names with the old labels (or the -1 placeholders) and caches
+        # that answer until the next reload. Reentrant: handler methods call
+        # load_file, and the counts call it too. Never held across an await —
+        # every caller runs in a worker thread.
+        self._reload_lock = threading.RLock()
+        # User-Annotations palette classes a mark uses (_apply_manual_nuclei_annotations);
+        # None lets the whole palette into the class list.
+        self._marked_cell_palette_names = None
         self.zarr_file = None
         self._zarr_file_obj = None  # Keep Zarr file object open for reuse
         self.centroids = None
@@ -2751,6 +2680,11 @@ class SegmentationHandler:
             force_reload: Whether to force a reload even if file is already loaded
             reload_segmentation_data: Whether to reload centroids and contours (set to False to only refresh annotations)
         """
+        with self._reload_lock:
+            self._load_file_locked(zarr_file_path, force_reload, reload_segmentation_data)
+
+    def _load_file_locked(self, zarr_file_path, force_reload, reload_segmentation_data):
+        """Body of :meth:`load_file`, run under ``_reload_lock``."""
 
         # Fast-path: if the same file is already loaded, check if reload is really needed
         if self._same_zarr_path(self.zarr_file, zarr_file_path):
@@ -3409,10 +3343,32 @@ class SegmentationHandler:
         class_id[cell_ids[contradicted]] = -1
         self.class_id = class_id
 
+    @staticmethod
+    def _marked_palette_names(palette, cell_class_ids):
+        """The User-Annotations palette classes that a mark still uses.
+
+        A run re-pins the palette with every class the previous one listed, so
+        the marks keep their meaning (``k`` is "is class k", ``-(2 + k)`` is "not
+        class k"). The class list takes only those a mark uses: the rest belong
+        to a result that was replaced, such as a Breast run's Epithelium after a
+        Bone run, and read as "none found". A palette without Negative control
+        is numbered by position (the offset in _apply_manual_nuclei_annotations),
+        so all of it is kept.
+        """
+        palette = [str(n) for n in (palette or [])]
+        if "Negative control" not in palette:
+            return set(palette)
+        ids = np.asarray(cell_class_ids, dtype=np.int64)
+        k = np.concatenate([ids[ids >= 0], -ids[ids <= -2] - 2])
+        k = np.unique(k[k < len(palette)])
+        return {palette[i] for i in k} | {"Negative control"}
+
     def _apply_manual_nuclei_annotations(self, zarr_file):
         # Always apply manual annotations to ensure handler state is synchronized with Zarr file
-            
+        # Every path out sets _marked_cell_palette_names; None (no store palette,
+        # or one this cannot read) lets the whole palette into the list.
         if 'User-Annotations' not in zarr_file:
+            self._marked_cell_palette_names = None
             return
         
         # Load structured array directly (no dict conversion for performance)
@@ -3425,6 +3381,8 @@ class SegmentationHandler:
             original_indices = None
         
         if manual_annotations is None or len(manual_annotations) == 0:
+            # No marks: none of the palette's own classes is used.
+            self._marked_cell_palette_names = {"Negative control"}
             # Initialize default classification data if none exists
             if self.class_name is None and self.centroids is not None:
                 self.class_name = ["Negative control"]
@@ -3448,6 +3406,7 @@ class SegmentationHandler:
         if cell_class_data.dtype.kind not in ['i', 'u']:
             # Not integer format - this should not happen with new format
             logger.warning(f"[_apply_manual_nuclei_annotations] Unexpected dtype for cell_class: {cell_class_data.dtype}. Expected integer format.")
+            self._marked_cell_palette_names = None
             return
         
         cell_class_ids = cell_class_data.copy() if hasattr(cell_class_data, 'copy') else cell_class_data
@@ -3469,7 +3428,12 @@ class SegmentationHandler:
             class_names_from_metadata, class_colors_from_metadata = read_user_anno_class_palette(
                 zarr_file['User-Annotations'], 'cell',
             )
-        
+        # Palette classes the list may gain: only those a mark uses. The full
+        # palette still decodes the marks below (its positions are their ids).
+        marked_names = self._marked_palette_names(class_names_from_metadata, cell_class_ids)
+        self._marked_cell_palette_names = marked_names
+        listed_from_metadata = [n for n in class_names_from_metadata if n in marked_names]
+
         if not np.any(non_empty_mask):
             if self.class_name is None and self.centroids is not None:
                 self.class_name = ["Negative control"]
@@ -3482,7 +3446,7 @@ class SegmentationHandler:
                 colors = (list(self.class_hex_color) if self.class_hex_color is not None
                           and len(self.class_hex_color) == len(names) else ["#808080"] * len(names))
                 color_map = dict(zip(class_names_from_metadata, class_colors_from_metadata or []))
-                missing = [n for n in class_names_from_metadata if n not in names]
+                missing = [n for n in listed_from_metadata if n not in names]
                 if missing:
                     self.class_name = np.array(names + missing)
                     self.class_hex_color = np.array(colors + [color_map.get(n, "#808080") for n in missing])
@@ -3504,12 +3468,12 @@ class SegmentationHandler:
             if self.class_name is None:
                 # Use class_names from metadata
                 if class_names_from_metadata:
-                    self.class_name = ["Negative control"] + [name for name in class_names_from_metadata if name != "Negative control"]
+                    self.class_name = ["Negative control"] + [name for name in listed_from_metadata if name != "Negative control"]
                     # Map colors to class names (helper already returned the palette).
                     if class_colors_from_metadata:
                         color_map = dict(zip(class_names_from_metadata, class_colors_from_metadata))
                         self.class_hex_color = ["#aaaaaa"]  # Negative control color
-                        for name in class_names_from_metadata:
+                        for name in listed_from_metadata:
                             if name != "Negative control":
                                 self.class_hex_color.append(color_map.get(name, "#808080"))
                     else:
@@ -3537,7 +3501,7 @@ class SegmentationHandler:
 
                     # Add missing classes from metadata
                     classes_added = []
-                    for meta_name in class_names_from_metadata:
+                    for meta_name in listed_from_metadata:
                         if meta_name not in current_names:
                             current_names.append(meta_name)
                             current_colors.append(color_map.get(meta_name, "#808080"))
@@ -3559,7 +3523,7 @@ class SegmentationHandler:
 
                 # Add missing classes from metadata
                 classes_added = []
-                for meta_name in class_names_from_metadata:
+                for meta_name in listed_from_metadata:
                     if meta_name not in current_names:
                         current_names.append(meta_name)
                         current_colors.append(color_map.get(meta_name, "#808080"))
@@ -3983,9 +3947,11 @@ class SegmentationHandler:
                     for i, name in enumerate(names_out):
                         if name in color_by_name:
                             colors_out[i] = color_by_name[name]
+                    # Only classes a mark uses (see _marked_palette_names).
+                    marked = self._marked_cell_palette_names
                     for n, c in zip(user_anno_names, user_anno_colors):
                         name = str(n)
-                        if name not in names_out:
+                        if name not in names_out and (marked is None or name in marked):
                             names_out.append(name)
                             colors_out.append(str(c))
         except Exception as e:
@@ -4620,45 +4586,15 @@ class SegmentationHandler:
         if counts is None:
             counts = {'class_counts_by_id': {}, 'dynamic_class_names': []}
 
-        # Add color information to the response
-        # Priority: user_annotation.attrs['class_colors'] (user's manual annotations) > self.class_hex_color (from ClassificationNode)
         result = counts.copy()
-        
-        # Get class names and colors
-        class_names_out = None
-        class_colors_out = None
-        
-        # Try to get colors from user_annotation.attrs first (most up-to-date)
-        try:
-            if self.zarr_file and os.path.exists(self.zarr_file):
-                if self._zarr_file_obj is not None:
-                    zarr_file = self._zarr_file_obj
-                else:
-                    zarr_file = open_zarr(self.zarr_file, 'r')
-                    self._zarr_file_obj = zarr_file
-                
-                if 'User-Annotations' in zarr_file:
-                    user_anno_names, user_anno_colors = read_user_anno_class_palette(
-                        zarr_file['User-Annotations'], 'cell',
-                    )
-                    if user_anno_names and len(user_anno_names) == len(user_anno_colors):
-                        class_names_out = [str(name) for name in user_anno_names]
-                        class_colors_out = [str(color) for color in user_anno_colors]
-        except Exception as e:
-            # Failed to read user annotation colors; will fall back to default colors.
-            logger.warning(f"Could not read user annotation colors from Zarr file: {e}")
-        
-        # Fallback to self.class_hex_color if user_annotation doesn't have colors
-        if class_names_out is None or class_colors_out is None:
-            if self.class_name is not None and self.class_hex_color is not None:
-                class_names_out = self.class_name.tolist() if hasattr(self.class_name, 'tolist') else list(self.class_name)
-                class_colors_out = self.class_hex_color.tolist() if hasattr(self.class_hex_color, 'tolist') else list(self.class_hex_color)
-        
-        # Always include class_names and class_colors in result if available
-        if class_names_out is not None and class_colors_out is not None:
-            result['class_names'] = class_names_out
-            result['class_colors'] = class_colors_out
-        
+        # The classifications endpoint's palette (User-Annotations colors, the
+        # classes a mark uses, names in class_id order). The raw User-Annotations
+        # palette also holds an earlier organ's types, which the frame put back
+        # in the list.
+        palette = self._build_class_palette()
+        if palette is not None:
+            result['class_names'], result['class_colors'] = palette
+
         return points, result
 
     def get_region_probability_histogram(self, x1, y1, x2, y2, class_idx):
@@ -7103,7 +7039,16 @@ class SegmentationHandler:
             'dynamic_class_names': [str, ...],
             'class_hex_colors': [str, ...]
           }
+
+        Under ``_reload_lock``: counted during another request's reload, the new
+        class names came with every cell still -1, and that all-zero answer was
+        cached until the next reload.
         """
+        with self._reload_lock:
+            return self._global_nuclei_label_counts_locked()
+
+    def _global_nuclei_label_counts_locked(self) -> Dict[str, Any]:
+        """Body of :meth:`get_global_nuclei_label_counts`, run under ``_reload_lock``."""
         # Use caching for performance - total_counts is called frequently
         # Check cache first to avoid expensive recalculations
         current_file = self.get_current_file_path()

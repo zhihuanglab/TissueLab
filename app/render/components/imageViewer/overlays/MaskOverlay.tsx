@@ -35,6 +35,8 @@ const MaskOverlay: React.FC<MaskOverlayProps> = ({
 }) => {
   const overlayRef = useRef<HTMLCanvasElement>(null);
   const requestIdRef = useRef(0);
+  /** The mask request in flight; a newer load, a path / key switch or unmount aborts it. */
+  const abortRef = useRef<AbortController | null>(null);
   /** A forceReload path refresh is in flight — re-read once its handler lands. */
   const awaitingHandlerReloadRef = useRef(false);
   // Rasterised mask, reused until the mask / colour / alpha actually change.
@@ -74,8 +76,14 @@ const MaskOverlay: React.FC<MaskOverlayProps> = ({
       return;
     }
 
+    // A newer viewport or mask supersedes any load still in flight: its result
+    // is dropped and it no longer owns the spinner. Abort it too, so a stale
+    // whole-slide mask stops downloading behind the one on screen.
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const requestId = ++requestIdRef.current;
     try {
-      const requestId = ++requestIdRef.current;
       onLoadingChange?.(true);
       
       // Get viewport bounds in image coordinates
@@ -111,9 +119,10 @@ const MaskOverlay: React.FC<MaskOverlayProps> = ({
       const result = await loadSegmentationMask(
         x1, y1, x2, y2, currentPath, canvasWidth, canvasHeight,
         selectedMaskKey ?? undefined,
+        { signal: controller.signal },
       );
 
-      if (requestId !== requestIdRef.current) {
+      if (requestId !== requestIdRef.current || result.aborted) {
         return;
       }
       
@@ -124,17 +133,20 @@ const MaskOverlay: React.FC<MaskOverlayProps> = ({
           offset: result.offset,
           requestedOffset: [requestedOffsetX, requestedOffsetY], // Store original requested coordinates
           requestedSize: [x2 - x1, y2 - y1], // Store original requested viewport size (RAW coordinates)
-          regionSize: (result as any).region_size as [number, number] | undefined, // Store actual region size from backend
+          regionSize: result.region_size, // Store actual region size from backend
           tissue_class: result.tissue_class
         });
       } else {
         setMaskData(null);
       }
     } catch (error) {
+      if (requestId !== requestIdRef.current) return;
       console.error('[MaskOverlay] Failed to load mask for viewport:', error);
       setMaskData(null);
     } finally {
-      onLoadingChange?.(false);
+      if (abortRef.current === controller) abortRef.current = null;
+      // A superseded load leaves the spinner to the load that replaced it.
+      if (requestId === requestIdRef.current) onLoadingChange?.(false);
     }
   }, [viewer, currentPath, selectedMaskKey]);
 
@@ -342,8 +354,14 @@ const MaskOverlay: React.FC<MaskOverlayProps> = ({
   // then redraws with maskData=null. Invalidate in-flight loads here.
   useLayoutEffect(() => {
     requestIdRef.current += 1;
+    abortRef.current?.abort();
+    abortRef.current = null;
     setMaskData((prev) => (prev === null ? prev : null));
   }, [currentPath, selectedMaskKey]);
+
+  useEffect(() => () => {
+    abortRef.current?.abort();
+  }, []);
 
   // Load mask when component mounts, path/mask selection changes, or viewport changes
   useEffect(() => {

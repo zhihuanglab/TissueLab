@@ -5,8 +5,8 @@ import { Label } from "@/components/ui/label"
 import { Button } from "@/components/ui/button"
 import { ImageAnnotation } from "@annotorious/react"
 import { useDispatch, useSelector } from "react-redux"
-import { useActiveSlidePath, useInstanceSlidePath } from "@/utils/viewer/slidePath";
-import { AppDispatch, RootState } from "@/store"
+import { selectActiveSlidePath, useActiveSlidePath, useInstanceSlidePath } from "@/utils/viewer/slidePath";
+import { AppDispatch, RootState, store } from "@/store"
 import { isSegmentationHandlerNotReadyError, segFetch } from '@/utils/common/segFetch'
 import { patchNegativeCountsFromPayload } from "@/utils/agent/patchClassification.utils";
 import { getErrorMessage } from "@/utils/common/apiResponse"
@@ -29,6 +29,7 @@ import eventBus from "@/utils/common/eventBus"
 import { usePathWriteAccess } from "@/hooks/usePathWriteAccess"
 import {
   getDefaultOutputPath,
+  keepsUnlistedPatchClass,
   scheduleCoalescedClassificationAfterAnnotation,
   scheduleCoalescedPatchClassificationAfterAnnotation,
 } from "@/utils/agent/workflow/workflow.utils"
@@ -155,6 +156,17 @@ export default function SelectionContent({
     },
     [dispatch],
   );
+  // One mark at a time: the popup now stays up until its save lands, so a
+  // second click on Yes must not send the same mark twice.
+  const markInFlightRef = useRef(false);
+  const beginMark = useCallback(() => {
+    if (markInFlightRef.current) return false;
+    markInFlightRef.current = true;
+    return true;
+  }, []);
+  const settleMark = useCallback(<T,>(request: Promise<T>) => request.finally(() => {
+    markInFlightRef.current = false;
+  }), []);
   /** Close after a mark that consumed the region; plain dismiss if unwired. */
   const discardRegion = useCallback(() => {
     (onDiscardRegion || onCancel)();
@@ -282,6 +294,7 @@ export default function SelectionContent({
   }, []);
 
   const refreshPatchCountsFromServer = useCallback(async () => {
+    const requestedFor = selectActiveSlidePath(store.getState());
     try {
       const resp = await segFetch(instanceIdProp, `${AI_SERVICE_API_ENDPOINT}/seg/v1/patch_classification`, {method: 'GET',
         returnAxiosFormat: true});
@@ -307,10 +320,16 @@ export default function SelectionContent({
         class_counts: coerceCounts(payload.class_counts, payload.class_name.length),
       };
 
+      // The local list is another slide's once the slide changed.
+      if (selectActiveSlidePath(store.getState()) !== requestedFor) return;
+      // Same rule as the viewer's load: a type the server leaves out stays only
+      // while it was added in the panel and not yet run, or a "not X" mark uses it.
+      const keepsUnlisted = keepsUnlistedPatchClass(patchNegativeCountsFromPayload(payload));
       if (reduxPatchClassificationData && reduxPatchClassificationData.class_name) {
         reduxPatchClassificationData.class_name.forEach((localName, index) => {
           const existingIndex = mergedData.class_name.findIndex((name) => name === localName);
           if (existingIndex === -1) {
+            if (!keepsUnlisted(localName)) return;
             const numericIds = mergedData.class_id
               .map((val) => (Number.isFinite(Number(val)) ? Number(val) : null))
               .filter((val) => val !== null) as number[];
@@ -429,9 +448,6 @@ export default function SelectionContent({
         annotatorInstance.viewer.raiseEvent('animation-finish');
       }
 
-      // Selection consumed by the mark — see markTissue. The region used to be
-      // recolored to the class here; there is no shape left to recolor now.
-      discardRegion();
       try {
         annotatorInstance?.viewer?.forceRedraw?.();
       } catch {}
@@ -456,10 +472,13 @@ export default function SelectionContent({
         return;
       }
 
-      void segFetch(instanceIdProp, `${AI_SERVICE_API_ENDPOINT}/tasks/v1/save_annotation`, {method: 'POST',
+      if (!beginMark()) { rollback(); return; }
+      void settleMark(segFetch(instanceIdProp, `${AI_SERVICE_API_ENDPOINT}/tasks/v1/save_annotation`, {method: 'POST',
         body: JSON.stringify(savePayload),
-        returnAxiosFormat: true})
+        returnAxiosFormat: true}))
         .then(() => {
+          // Selection consumed by the mark — see markTissue.
+          discardRegion();
           try {
             eventBus.emit('refresh-annotations');
           } catch {}
@@ -503,7 +522,7 @@ export default function SelectionContent({
         toast.error(getErrorMessage(error, 'Unable to mark nuclei for this region.'));
       }
     }
-  }, [assertWritable, toastIfDenied, currentPath, shapeCoords, annotation, nucleiClasses, applyOptimisticAnnotationTypes, annotatorInstance, onCancel, discardRegion, formattedPath, selectedTool, currentOrgan, instanceIdProp, updateAfterEveryAnnotation, dispatch, refreshGtHighlightIndices]);
+  }, [assertWritable, toastIfDenied, currentPath, shapeCoords, annotation, nucleiClasses, applyOptimisticAnnotationTypes, annotatorInstance, onCancel, discardRegion, beginMark, settleMark, formattedPath, selectedTool, currentOrgan, instanceIdProp, updateAfterEveryAnnotation, dispatch, refreshGtHighlightIndices]);
 
   /** Mark region as "NOT this class" (negative selection): same as tissue, exclude_classes=[className] */
   const markNucleiExclude = useCallback(async (item: { name: string }) => {
@@ -578,8 +597,6 @@ export default function SelectionContent({
         annotatorInstance.viewer.raiseEvent('animation-finish');
       }
 
-      // Selection consumed by the mark — see markTissue.
-      discardRegion();
       try {
         annotatorInstance?.viewer?.forceRedraw?.();
       } catch {}
@@ -599,10 +616,13 @@ export default function SelectionContent({
       // Send the drawn polygon vertices for a negative selection too, so the
       // stored geometry is the real lasso shape, not just its 4-corner bbox.
       if (polygonRawPoints) savePayload.polygon_vertices = polygonRawPoints;
-      void segFetch(instanceIdProp, `${AI_SERVICE_API_ENDPOINT}/tasks/v1/save_annotation`, {method: 'POST',
+      if (!beginMark()) { rollback(); return; }
+      void settleMark(segFetch(instanceIdProp, `${AI_SERVICE_API_ENDPOINT}/tasks/v1/save_annotation`, {method: 'POST',
         body: JSON.stringify(savePayload),
-        returnAxiosFormat: true})
+        returnAxiosFormat: true}))
         .then(() => {
+          // Selection consumed by the mark — see markTissue.
+          discardRegion();
           eventBus.emit('refresh-annotations');
           eventBus.emit('refresh-websocket-path', { path: formattedPath, skipViewportRefresh: true });
           toast.success(`Marked region as not "${item.name}"`);
@@ -630,7 +650,7 @@ export default function SelectionContent({
       console.error('markNucleiExclude error:', e);
       toast.error(getErrorMessage(e, 'Unable to mark nuclei exclude for this region.'));
     }
-  }, [assertWritable, toastIfDenied, currentPath, shapeCoords, annotation, nucleiClasses, applyOptimisticAnnotationTypes, formattedPath, currentOrgan, instanceIdProp, annotatorInstance, onCancel, discardRegion, updateAfterEveryAnnotation, dispatch, refreshGtHighlightIndices]);
+  }, [assertWritable, toastIfDenied, currentPath, shapeCoords, annotation, nucleiClasses, applyOptimisticAnnotationTypes, formattedPath, currentOrgan, instanceIdProp, annotatorInstance, onCancel, discardRegion, beginMark, settleMark, updateAfterEveryAnnotation, dispatch, refreshGtHighlightIndices]);
 
   const markTissue = useCallback(async (classId: number) => {
     // Check if in samples directory first
@@ -766,16 +786,18 @@ export default function SelectionContent({
       return;
     }
 
-    // The drawing was only the selection for this mark — drop it instead of
-    // leaving a manual annotation on the slide. save_patch (below) still writes
-    // the polygon to Zarr as the patch selection geometry.
-    discardRegion();
+    if (!beginMark()) { revertOptimisticUpdates(); return; }
 
     // Direct API call (same as cell annotation) - no queue
-    void segFetch(instanceIdProp, saveUrl, {method: 'POST',
+    void settleMark(segFetch(instanceIdProp, saveUrl, {method: 'POST',
       body: JSON.stringify(payload),
-      returnAxiosFormat: true})
+      returnAxiosFormat: true}))
       .then((response) => {
+        // The drawing was only the selection for this mark — drop it instead of
+        // leaving a manual annotation on the slide; save_patch wrote the polygon
+        // to Zarr as the patch selection geometry. Only once the save landed:
+        // a failed mark keeps the drawing so the user can retry or save it.
+        discardRegion();
         try {
           // Update UI immediately (synchronous)
           const matchingIndices: number[] = response?.data?.data?.matching_indices ?? response?.data?.matching_indices ?? [];
@@ -833,7 +855,7 @@ export default function SelectionContent({
         
         if (toastIfDenied(err, 'annotate tissue', 'Failed to save tissue annotations.')) {
           // path ACL denial already toasted
-        } else if (errorMessage.includes('Patch coordinates data could not be loaded from Zarr') || 
+        } else if (errorMessage.includes('has no patches yet') || 
                    errorMessage.includes('Zarr') || 
                    errorMessage.includes('patch coordinates')) {
           toast.error(getErrorMessage(err, 'Unable to load patch data. Please ensure the image has been properly processed and try again.'));
@@ -847,7 +869,7 @@ export default function SelectionContent({
         
         eventBus.emit('refresh-websocket-path', { path: zarrPath, forceReload: true });
       });
-  }, [assertWritable, toastIfDenied, currentPath, shapeCoords, reduxPatchClassificationData, annotation, formattedPath, currentPatches, isPointInsidePolygon, dispatch, recolorPatchOverlay, annotatorInstance, onCancel, discardRegion, updatePatchAfterEveryAnnotation, refreshPatchCountsFromServer, refreshGtHighlightIndices]);
+  }, [assertWritable, toastIfDenied, currentPath, shapeCoords, reduxPatchClassificationData, annotation, formattedPath, currentPatches, isPointInsidePolygon, dispatch, recolorPatchOverlay, annotatorInstance, onCancel, discardRegion, beginMark, settleMark, updatePatchAfterEveryAnnotation, refreshPatchCountsFromServer, refreshGtHighlightIndices, instanceIdProp]);
 
   /** Mark region as "NOT this class" (negative selection): tissue_class=null, exclude_classes=[className] */
   const markTissueExclude = useCallback(async (classId: number) => {
@@ -933,13 +955,14 @@ export default function SelectionContent({
       onCancel();
       return;
     }
-    // Selection consumed by the mark — see markTissue.
-    discardRegion();
     const zarrPath = getDefaultOutputPath(formattedPath);
-    void segFetch(instanceIdProp, saveUrl, {method: 'POST',
+    if (!beginMark()) { revertOptimisticUpdates(); return; }
+    void settleMark(segFetch(instanceIdProp, saveUrl, {method: 'POST',
       body: JSON.stringify(payload),
-      returnAxiosFormat: true})
+      returnAxiosFormat: true}))
       .then((response) => {
+        // Selection consumed by the mark — see markTissue.
+        discardRegion();
         const matchingIndices: number[] = response?.data?.data?.matching_indices ?? response?.data?.matching_indices ?? [];
         if (matchingIndices.length > 0) {
           const normalizedIds = matchingIndices.map((i: number) => Number(i));
@@ -973,7 +996,7 @@ export default function SelectionContent({
         }
         eventBus.emit('refresh-websocket-path', { path: zarrPath, forceReload: true });
       });
-  }, [assertWritable, toastIfDenied, currentPath, shapeCoords, reduxPatchClassificationData, annotation, formattedPath, currentPatches, isPointInsidePolygon, dispatch, recolorPatchOverlay, annotatorInstance, onCancel, discardRegion, updatePatchAfterEveryAnnotation, refreshPatchCountsFromServer, refreshGtHighlightIndices]);
+  }, [assertWritable, toastIfDenied, currentPath, shapeCoords, reduxPatchClassificationData, annotation, formattedPath, currentPatches, isPointInsidePolygon, dispatch, recolorPatchOverlay, annotatorInstance, onCancel, discardRegion, beginMark, settleMark, updatePatchAfterEveryAnnotation, refreshPatchCountsFromServer, refreshGtHighlightIndices, instanceIdProp]);
 
   const clearNucleiAnnotations = useCallback(async () => {
     // Check if in samples directory

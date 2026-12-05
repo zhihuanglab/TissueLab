@@ -23,6 +23,55 @@ import { EMPTY_OVERLAY_PENDING, type OverlayPendingRequest } from '@/utils/viewe
 
 // Per-instance previous path (survives remount of a given viewer session).
 const prevPathByInstance = new Map<string, string | null>();
+// The slide the shared annotation state (classes, patch data, ...) was last
+// reset for. Opening a slide from a file list replaces the viewer instance, so
+// the new instance has no previous path of its own to compare against.
+let lastActivePath: string | null = null;
+
+/** Drop the shared annotation state that belongs to the slide being left. */
+function resetSlideScopedState(dispatch: AppDispatch) {
+  dispatch(setAnnotations([]));
+  dispatch(clearNucleiSegmentation());
+  dispatch(clearTissueSegmentation());
+  dispatch(clearGtHighlightIndices());
+  dispatch(clearAnnotationTypes());
+  dispatch(clearPatchOverrides());
+
+  const currentPatchData = store.getState().annotations.patchClassificationData;
+  if (currentPatchData && currentPatchData.class_name.length > 1) {
+    dispatch(
+      setPatchClassificationData({
+        class_id: [0],
+        class_name: ['Negative control'],
+        class_hex_color: ['#aaaaaa'],
+        class_counts: [0],
+      }),
+    );
+  } else if (currentPatchData?.class_counts?.some((count) => count > 0)) {
+    dispatch(
+      setPatchClassificationData({
+        ...currentPatchData,
+        class_counts: currentPatchData.class_counts.map(() => 0),
+      }),
+    );
+  }
+
+  const currentNucleiClasses = store.getState().annotations.nucleiClasses;
+  if (currentNucleiClasses.length > 1) {
+    dispatch(resetNucleiClasses());
+  } else if (currentNucleiClasses.some((cls) => cls.count > 0)) {
+    dispatch(setNucleiClasses(currentNucleiClasses.map((cls) => ({ ...cls, count: 0 }))));
+  }
+
+  dispatch(resetRegionClasses());
+  dispatch(setActiveManualClassificationClass(null));
+  dispatch(classificationRequestComplete());
+  dispatch(resetClassificationEnabled());
+
+  if (store.getState().annotations.isEditPanelOpen) {
+    dispatch(toggleEditPanel());
+  }
+}
 
 interface UseFileChangeHandlerParams {
   currentPath: string | null;
@@ -111,6 +160,12 @@ export const useFileChangeHandler = (params: UseFileChangeHandlerParams) => {
 
     if (!prevPathByInstance.has(pathKey)) {
       prevPathByInstance.set(pathKey, currentPath);
+      // A fresh instance for another slide still finds the last slide's
+      // classes in the shared store; nothing else clears them.
+      if (currentPath && lastActivePath && currentPath !== lastActivePath) {
+        resetSlideScopedState(dispatch);
+      }
+      if (currentPath) lastActivePath = currentPath;
       return;
     }
 
@@ -125,10 +180,7 @@ export const useFileChangeHandler = (params: UseFileChangeHandlerParams) => {
         clearViewportOverlayCaches(instanceId);
       }
 
-      dispatch(setAnnotations([]));
-      dispatch(clearNucleiSegmentation());
-      dispatch(clearTissueSegmentation());
-      dispatch(clearGtHighlightIndices());
+      resetSlideScopedState(dispatch);
       // Cell overlay state is emptied during render in OpenSeadragonContainer
       // (covers inactive panes). Do not setState again here — a fresh `[]`
       // would schedule another commit after layout.
@@ -142,58 +194,14 @@ export const useFileChangeHandler = (params: UseFileChangeHandlerParams) => {
         pendingFlushPathRef.current = prevPath;
       }
 
-      dispatch(clearAnnotationTypes());
-
       // Do NOT send set_path:"" — races with the real set_path in OSD container.
       // releaseBinding() already forgets the bound path.
 
-      dispatch(clearPatchOverrides());
-      const currentPatchData = store.getState().annotations.patchClassificationData;
-      if (currentPatchData && currentPatchData.class_name.length > 1) {
-        dispatch(
-          setPatchClassificationData({
-            class_id: [0],
-            class_name: ['Negative control'],
-            class_hex_color: ['#aaaaaa'],
-            class_counts: [0],
-          }),
-        );
-      } else if (currentPatchData?.class_counts?.some((count) => count > 0)) {
-        dispatch(
-          setPatchClassificationData({
-            ...currentPatchData,
-            class_counts: currentPatchData.class_counts.map(() => 0),
-          }),
-        );
-      }
       setAllTilesLoaded(false);
       setExistAnnotationFile(false);
       releaseBinding();
 
       lastHashRef.current = null;
-
-      const currentNucleiClasses = store.getState().annotations.nucleiClasses;
-      if (currentNucleiClasses.length > 1) {
-        dispatch(resetNucleiClasses());
-      } else {
-        const hasNonZeroCounts = currentNucleiClasses.some((cls) => cls.count > 0);
-        if (hasNonZeroCounts) {
-          dispatch(
-            setNucleiClasses(
-              currentNucleiClasses.map((cls) => ({ ...cls, count: 0 })),
-            ),
-          );
-        }
-      }
-
-      dispatch(resetRegionClasses());
-      dispatch(setActiveManualClassificationClass(null));
-      dispatch(classificationRequestComplete());
-      dispatch(resetClassificationEnabled());
-
-      if (store.getState().annotations.isEditPanelOpen) {
-        dispatch(toggleEditPanel());
-      }
 
       if (
         viewerInstanceRef.current &&
@@ -208,6 +216,7 @@ export const useFileChangeHandler = (params: UseFileChangeHandlerParams) => {
     }
 
     prevPathByInstance.set(pathKey, currentPath);
+    if (currentPath) lastActivePath = currentPath;
     // Setter identities from useState are stable — keep deps on path only.
   }, [currentPath, instanceId, isActive, dispatch]);
 };

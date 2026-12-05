@@ -2293,7 +2293,10 @@ def get_tile(level: int, col: int, row: int, scale_factor: float = 1.0,
     except Exception as e:
         if expected_epoch is not None and session_data.get('tile_epoch', 0) != expected_epoch:
             return {"status": "stale", "message": "Slide changed during decoding"}
-        if session_slide is not None and _slide_gone_during_read(
+        # A shared read holds its own retained handle, so a failure there is
+        # the read failing; its snapshot is a copy and never matches the live
+        # session, which reported every such error as "closed during the read".
+        if _session_snapshot is None and session_slide is not None and _slide_gone_during_read(
             session_id, session_data, session_slide, read_epoch
         ):
             logger.info(

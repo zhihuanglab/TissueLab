@@ -34,6 +34,8 @@ import {
 import { workflowZarrPathsMatch } from '@/utils/agent/workflow/pathNorm';
 // Empty CentroidsArray constant for reuse
 const EMPTY_CENTROIDS = new CentroidsArray(new Int32Array(0), 0);
+// One decoder for every compressed JSON frame instead of one per message.
+const JSON_FRAME_DECODER = new TextDecoder();
 const EMPTY_PATCHES: PatchOverlayEntry[] = [];
 
 type ViewportPayloadResult = {
@@ -164,106 +166,6 @@ export const useWebSocketMessageHandler = (params: UseWebSocketMessageHandlerPar
   onBindFailedRef.current = onBindFailed;
   expectsWireFrameRef.current = expectsWireFrame;
 
-  // Process different types of WebSocket messages
-  const processWebSocketMessage = useCallback(
-    async (data: any): Promise<ViewportPayloadResult | null> => {
-      const isImageFile = isStaticImagePath(currentPath);
-
-      // Any set_path success ack ("Path set successfully" / "Path already set").
-      if (data.status === 'success' && data.type === 'set_path') {
-        await handleZarrLoadedSuccess(data);
-        return null;
-      }
-
-      if (data.status === 'info') {
-        return null;
-      }
-
-      // Handle standalone success messages
-      if (data.status === 'success') {
-        if (viewerInstance) {
-          viewerInstance.viewport.update();
-        }
-        return null;
-      }
-
-      let viewportResult: ViewportPayloadResult | null = null;
-
-      // Handle centroids
-      if (data.type === 'centroids' && (Array.isArray(data.centroids) || data.centroids instanceof CentroidsArray)) {
-        // Late reply after reset — do not paint/settle (new flight owns settle).
-        if (takeAbandonedCellReplyRef.current?.('centroids')) {
-          viewportResult = null;
-        } else {
-          viewportResult = await handleCentroidsMessage(data, isImageFile);
-        }
-      }
-      // Handle patches
-      else if (data.type === 'patches' && Array.isArray(data.patches)) {
-        if (!isPatchesFlyingRef.current?.()) {
-          viewportResult = null;
-        } else {
-          viewportResult = await handlePatchesMessage(data, isImageFile);
-        }
-      }
-      // Handle cell overlays (contours LOD + nuclei high-zoom annotations)
-      else if (
-        (data.type === 'all_annotations' && Array.isArray(data.all_annotations)) ||
-        (data.type === 'annotations' && Array.isArray(data.annotations))
-      ) {
-        const abandonKind =
-          data.type === 'all_annotations' ? 'all_annotations' : 'annotations';
-        if (takeAbandonedCellReplyRef.current?.(abandonKind)) {
-          // Skip applyContourFrame entirely so FIFO stays aligned with the new request.
-          viewportResult = null;
-        } else {
-          viewportResult = await handleCellOverlayMessage(data, isImageFile);
-        }
-      }
-      // Handle errors and other messages
-      else {
-        handleOtherMessages(data, isImageFile);
-      }
-
-        if (viewportResult) {
-        if (viewportResult.hasData) {
-          setExistAnnotationFile(true);
-        }
-        // Applied frames (empty or not) settle nuclei/patches; stale drops keep pending.
-        setPendingRequest((prev) => {
-          if (!viewportResult.applied) return prev;
-          const kind = settleKindForMessage(data);
-          if (kind === 'cell') return { ...prev, nuclei: false };
-          if (kind === 'patches') return { ...prev, patches: false };
-          return prev;
-        });
-      }
-      return viewportResult;
-    },
-    [
-      currentPath,
-      viewerInstance,
-      dispatch,
-      setCentroids,
-      setRenderingAnnotations,
-      setPatches,
-      setExistAnnotationFile,
-      setPendingRequest,
-      onBindAcked,
-      onBindFailed,
-      onHandlerReady,
-      refreshPatchClassificationData,
-      handleLoadClassification,
-      isZarrInitializing,
-      annotationsCounter,
-      lastSentPathRef,
-    ]
-  );
-
-  useEffect(() => {
-    processWebSocketMessageRef.current = processWebSocketMessage;
-  }, [processWebSocketMessage]);
-
   useEffect(() => {
     if (!socket) {
       return;
@@ -317,7 +219,7 @@ export const useWebSocketMessageHandler = (params: UseWebSocketMessageHandlerPar
             // Overlay frames are self-describing; anything else is compressed JSON.
             data =
               parseOverlayFrame(decompressed) ??
-              JSON.parse(new TextDecoder().decode(decompressed));
+              JSON.parse(JSON_FRAME_DECODER.decode(decompressed));
           } catch (error) {
             console.error('[WS COMPRESSED] Failed to decompress/parse data:', error);
             // Abandon open cell flight — do not wipe FIFO then race a retry enqueue.
@@ -625,7 +527,11 @@ export const useWebSocketMessageHandler = (params: UseWebSocketMessageHandlerPar
         const colorsChanged = nextClasses.some(
           (cls, idx) => cls.color !== currentNucleiClasses[idx]?.color,
         );
-        if (namesChanged || colorsChanged) {
+        // A panel-added class the backend now lists becomes the slide's (persisted).
+        const persistedChanged = nextClasses.some(
+          (cls, idx) => cls.persisted !== currentNucleiClasses[idx]?.persisted,
+        );
+        if (namesChanged || colorsChanged || persistedChanged) {
           dispatch(setNucleiClasses(nextClasses));
           if (namesChanged) {
             eventBus.emit('refresh-annotations');
@@ -699,7 +605,7 @@ export const useWebSocketMessageHandler = (params: UseWebSocketMessageHandlerPar
             // panned during flight, live may sit outside this reply's request
             // AABB — still paint the merged cache (image-space) so we don't
             // blank the overlay; catch-up will fill the newly exposed margin.
-            const live = getVisibleImageCoordinates(viewerInstanceRef.current)?.image;
+            const live = getVisibleImageCoordinates(viewerInstanceRef.current, { includeScreen: false })?.image;
             const hit =
               iid && pathKey && live
                 ? tryHitViewportContourCache(iid, pathKey, live)
@@ -828,4 +734,113 @@ export const useWebSocketMessageHandler = (params: UseWebSocketMessageHandlerPar
       currentPath,
     ]
   );
+
+  // Process different types of WebSocket messages. Declared after the handlers
+  // it calls and depends on them, so it never runs a stale copy after
+  // instanceId or the slide changes.
+  const processWebSocketMessage = useCallback(
+    async (data: any): Promise<ViewportPayloadResult | null> => {
+      const isImageFile = isStaticImagePath(currentPath);
+
+      // Any set_path success ack ("Path set successfully" / "Path already set").
+      if (data.status === 'success' && data.type === 'set_path') {
+        await handleZarrLoadedSuccess(data);
+        return null;
+      }
+
+      if (data.status === 'info') {
+        return null;
+      }
+
+      // Handle standalone success messages
+      if (data.status === 'success') {
+        if (viewerInstance) {
+          viewerInstance.viewport.update();
+        }
+        return null;
+      }
+
+      let viewportResult: ViewportPayloadResult | null = null;
+
+      // Handle centroids
+      if (data.type === 'centroids' && (Array.isArray(data.centroids) || data.centroids instanceof CentroidsArray)) {
+        // Late reply after reset — do not paint/settle (new flight owns settle).
+        if (takeAbandonedCellReplyRef.current?.('centroids')) {
+          viewportResult = null;
+        } else {
+          viewportResult = await handleCentroidsMessage(data, isImageFile);
+        }
+      }
+      // Handle patches
+      else if (data.type === 'patches' && Array.isArray(data.patches)) {
+        if (!isPatchesFlyingRef.current?.()) {
+          viewportResult = null;
+        } else {
+          viewportResult = await handlePatchesMessage(data, isImageFile);
+        }
+      }
+      // Handle cell overlays (contours LOD + nuclei high-zoom annotations)
+      else if (
+        (data.type === 'all_annotations' && Array.isArray(data.all_annotations)) ||
+        (data.type === 'annotations' && Array.isArray(data.annotations))
+      ) {
+        const abandonKind =
+          data.type === 'all_annotations' ? 'all_annotations' : 'annotations';
+        if (takeAbandonedCellReplyRef.current?.(abandonKind)) {
+          // Skip applyContourFrame entirely so FIFO stays aligned with the new request.
+          viewportResult = null;
+        } else {
+          viewportResult = await handleCellOverlayMessage(data, isImageFile);
+        }
+      }
+      // Handle errors and other messages
+      else {
+        handleOtherMessages(data, isImageFile);
+      }
+
+      if (viewportResult) {
+        if (viewportResult.hasData) {
+          setExistAnnotationFile(true);
+        }
+        // Applied frames (empty or not) settle nuclei/patches; stale drops keep pending.
+        // Returns `prev` when the flag is already clear: a fresh object would
+        // re-render the container and its toolbar on every reply for nothing.
+        setPendingRequest((prev) => {
+          if (!viewportResult.applied) return prev;
+          const kind = settleKindForMessage(data);
+          if (kind === 'cell') return prev.nuclei ? { ...prev, nuclei: false } : prev;
+          if (kind === 'patches') return prev.patches ? { ...prev, patches: false } : prev;
+          return prev;
+        });
+      }
+      return viewportResult;
+    },
+    [
+      currentPath,
+      viewerInstance,
+      dispatch,
+      setCentroids,
+      setRenderingAnnotations,
+      setPatches,
+      setExistAnnotationFile,
+      setPendingRequest,
+      onBindAcked,
+      onBindFailed,
+      onHandlerReady,
+      refreshPatchClassificationData,
+      handleLoadClassification,
+      isZarrInitializing,
+      annotationsCounter,
+      lastSentPathRef,
+      handleZarrLoadedSuccess,
+      handleCentroidsMessage,
+      handlePatchesMessage,
+      handleCellOverlayMessage,
+      handleOtherMessages,
+    ]
+  );
+
+  useEffect(() => {
+    processWebSocketMessageRef.current = processWebSocketMessage;
+  }, [processWebSocketMessage]);
 };

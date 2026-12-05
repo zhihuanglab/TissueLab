@@ -42,6 +42,8 @@ import {
   type PatchOverlayEntry,
 } from "@/store/slices/viewer/annotationSlice";
 import { patchNegativeCountsFromPayload } from "@/utils/agent/patchClassification.utils";
+import { keepsUnlistedPatchClass } from "@/utils/agent/workflow/workflow.utils";
+import { selectActiveSlidePath } from "@/utils/viewer/slidePath";
 import {
   RectangleCoords,
   resetShapeData,
@@ -76,7 +78,8 @@ import {
 // Workflow utility
 import AnnotationPopup from "@/components/imageViewer/toolBox/AnnotationPopup";
 import RulerTooltip from "@/components/imageViewer/viewer/RulerTooltip";
-import ViewerStatusBar from "@/components/imageViewer/viewer/ViewerStatusBar";
+import ViewportReadoutStatusBar from "@/components/imageViewer/viewer/ViewportReadoutStatusBar";
+import { createViewportReadoutStore } from "@/utils/viewer/viewportReadoutStore";
 import ViewerToolbar from "@/components/imageViewer/viewer/ViewerToolbar";
 import ZStackController from "@/components/imageViewer/viewer/ZStackController";
 import { useWs } from "@/contexts/WsProvider";
@@ -161,6 +164,15 @@ const OpenSeadragonViewer = dynamic(
 const EMPTY_CENTROIDS = new CentroidsArray(new Int32Array(0), 0);
 const EMPTY_ANNOTATIONS: any[] = [];
 const EMPTY_PATCHES: PatchOverlayEntry[] = [];
+/** Tiles refresh via the zLayerChanged listener in the viewer. Module-level so its identity is stable. */
+const noopLayerChange = () => {};
+
+/**
+ * Per viewer instance, the slide the store's tissue type list was last read for
+ * (kept across a viewer rebuild). Per instance: with two viewers on different
+ * slides, one shared value would make each think the list was the other's.
+ */
+const patchListReadFor = new Map<string, string | null>();
 
 const OpenSeadragonContainer: React.FC<{ instanceId?: string }> = ({
   instanceId,
@@ -655,14 +667,9 @@ const OpenSeadragonContainer: React.FC<{ instanceId?: string }> = ({
   // Pointer position lives outside React (pointerPositionStore): OSD reports
   // every mouse move, and holding it here re-rendered this whole component —
   // the largest in the app — on each one. Only ViewerStatusBar subscribes now.
-  const [imageBounds, setImageBounds] = useState({
-    x1: 0,
-    y1: 0,
-    x2: 0,
-    y2: 0,
-  });
-  const [imageRotation, setImageRotation] = useState(0);
-  const [magnification, setMagnification] = useState(1);
+  // Same for the bounds / rotation / zoom readout: the gestures hook writes it to
+  // this per-instance store and only the status bar subscribes.
+  const [viewportReadout] = useState(createViewportReadoutStore);
 
   const [allTilesLoaded, setAllTilesLoaded] = useState(false);
   const [loadingMask, setLoadingMask] = useState(false);
@@ -804,14 +811,26 @@ const OpenSeadragonContainer: React.FC<{ instanceId?: string }> = ({
         // Start with all server classes
         const finalClasses = [...serverClasses];
 
-        // Then add local classes that are not in server
-        if (currentPatchData && currentPatchData.class_name) {
+        // Then add local classes that are not in server: types added on this
+        // slide and not sent with a run yet, and types a "not X" mark uses.
+        // A list loaded for another slide is that slide's: merged in, its
+        // types would show in Teach and go into the next run. So would an
+        // earlier result's unmarked types after a run with another organ.
+        const listPath = selectActiveSlidePath(store.getState());
+        const readForKey = instanceId ?? "";
+        const localIsThisSlide = !!listPath && patchListReadFor.get(readForKey) === listPath;
+        patchListReadFor.set(readForKey, listPath);
+        const keepsUnlisted = keepsUnlistedPatchClass(
+          patchNegativeCountsFromPayload(payload),
+        );
+        if (localIsThisSlide && currentPatchData && currentPatchData.class_name) {
           currentPatchData.class_name.forEach((localName, index) => {
             if (
               !finalClasses.some(
                 (serverClass) => serverClass.name === localName,
               )
             ) {
+              if (!keepsUnlisted(localName)) return;
               const numericIds = finalClasses
                 .map((cls) =>
                   Number.isFinite(Number(cls.class_id))
@@ -908,6 +927,8 @@ const OpenSeadragonContainer: React.FC<{ instanceId?: string }> = ({
           }
         }
       } else {
+        // The slide has no classes of its own: the store's list is this slide's.
+        patchListReadFor.set(instanceId ?? "", selectActiveSlidePath(store.getState()));
         const fallback = store.getState().annotations.patchClassificationData;
         if (fallback && fallback.class_name.length > 0) {
           dispatch(setPatchClassificationData(fallback));
@@ -1203,6 +1224,11 @@ const OpenSeadragonContainer: React.FC<{ instanceId?: string }> = ({
   // actually show instead of writing the shared setting back — that keeps two
   // viewers from fighting over it, and needs no reconciliation pass.
   const effectiveMaskKey = reconcileMaskKey(selectedMaskKey, maskOptions);
+  // Stable so the toolbar can skip re-rendering on every overlay reply.
+  const handleSelectMaskKey = useCallback(
+    (key: string) => dispatch(setSelectedMaskKey(key)),
+    [dispatch],
+  );
 
   useEffect(() => {
     // Keep the user's Cell/Patch toggle when the slide is still open — socket may
@@ -2425,9 +2451,9 @@ const OpenSeadragonContainer: React.FC<{ instanceId?: string }> = ({
     annotatorInstance,
     zoomSpeed,
     trackpadGesture,
-    setImageBounds,
-    setImageRotation,
-    setMagnification,
+    setImageBounds: viewportReadout.setBounds,
+    setImageRotation: viewportReadout.setRotation,
+    setMagnification: viewportReadout.setMagnification,
   });
 
   // Lasso bypasses Annotorious drawing, so Annotorious never calls
@@ -2958,7 +2984,7 @@ const OpenSeadragonContainer: React.FC<{ instanceId?: string }> = ({
         maskModeAvailable={maskModeAvailable}
         maskOptions={maskOptions}
         selectedMaskKey={effectiveMaskKey}
-        onSelectMaskKey={(key) => dispatch(setSelectedMaskKey(key))}
+        onSelectMaskKey={handleSelectMaskKey}
         onGoToRecommended={handleGoToRecommended}
         onlineUsers={onlineUsers}
       />
@@ -2999,9 +3025,7 @@ const OpenSeadragonContainer: React.FC<{ instanceId?: string }> = ({
             >
               <ZStackController
                 sessionId={currentInstanceId || "default"}
-                onLayerChange={() => {
-                  /* tiles refresh via zLayerChanged listener in viewer */
-                }}
+                onLayerChange={noopLayerChange}
               />
             </div>
           )}
@@ -3076,10 +3100,8 @@ const OpenSeadragonContainer: React.FC<{ instanceId?: string }> = ({
           )}
 
           {/* Status bar at the bottom of the viewer */}
-          <ViewerStatusBar
-            imageBounds={imageBounds}
-            imageRotation={imageRotation}
-            magnification={magnification}
+          <ViewportReadoutStatusBar
+            viewportReadout={viewportReadout}
             currentWSIFileInfo={currentWSIFileInfo}
             loadingAnnotations={loadingAnnotations}
             loadingMask={loadingMask}
