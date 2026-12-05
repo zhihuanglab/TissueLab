@@ -15,6 +15,7 @@ to the nested Chat Completions shape.
 import json
 from typing import Any, Dict, List, Optional
 
+import openai
 from openai import OpenAI
 
 from app.services import llm_config
@@ -136,6 +137,29 @@ def _schema_not_supported(error: Exception) -> bool:
     ))
 
 
+def _inference_error(error: Exception, client: Any, model: str) -> RuntimeError:
+    """What went wrong with the model call, in terms of the user's settings.
+
+    The endpoint may be any OpenAI-compatible server, so the message names the
+    configured endpoint, not OpenAI, and says where to fix it.
+    """
+    prefs = "in Preferences > AI Models"
+    base_url = str(getattr(client, "base_url", "") or "").rstrip("/") or "the configured endpoint"
+    if isinstance(error, openai.APITimeoutError):
+        text = f"The AI model at {base_url} did not answer in time. Try again, or check the endpoint {prefs}."
+    elif isinstance(error, openai.APIConnectionError):
+        text = f"Could not reach the AI model at {base_url}. Make sure it is running and the endpoint {prefs} is right."
+    elif isinstance(error, openai.AuthenticationError):
+        text = f"The AI model at {base_url} rejected the API key. Check the key {prefs}."
+    elif isinstance(error, openai.NotFoundError):
+        text = f"The AI model at {base_url} has no model named \"{model}\". Check the model name {prefs}."
+    elif isinstance(error, openai.RateLimitError):
+        text = f"The AI model at {base_url} is rate limiting requests or is out of quota. Try again later."
+    else:
+        text = f"The AI model request failed: {str(error).rstrip('.')}."
+    return RuntimeError(text)
+
+
 class OpenAIProvider(LLMProvider):
     """OpenAI-compatible provider (Chat Completions or Responses API)."""
 
@@ -195,7 +219,7 @@ class OpenAIProvider(LLMProvider):
             response = self.client.chat.completions.create(**kwargs)
         except Exception as e:
             if not json_schema or not _schema_not_supported(e):
-                raise RuntimeError(f"OpenAI inference failed: {str(e)}") from e
+                raise _inference_error(e, self.client, model) from e
             # Servers that implement only ``json_object`` reject the schema
             # form. Retry with the schema inlined in
             # the system prompt so the model still knows the required shape.
@@ -214,7 +238,7 @@ class OpenAIProvider(LLMProvider):
             try:
                 response = self.client.chat.completions.create(**kwargs)
             except Exception as e2:
-                raise RuntimeError(f"OpenAI inference failed: {str(e2)}") from e2
+                raise _inference_error(e2, self.client, model) from e2
 
         message = response.choices[0].message if getattr(response, "choices", None) else None
         text = (getattr(message, "content", None) or "") if message is not None else ""
@@ -247,7 +271,7 @@ class OpenAIProvider(LLMProvider):
         try:
             response = self.client.responses.create(**kwargs)
         except Exception as e:
-            raise RuntimeError(f"OpenAI inference failed: {str(e)}") from e
+            raise _inference_error(e, self.client, kwargs["model"]) from e
 
         text = _extract_response_text(response)
         tool_calls: List[ToolCall] = []

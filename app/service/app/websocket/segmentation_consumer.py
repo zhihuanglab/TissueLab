@@ -1,4 +1,5 @@
 import json
+import math
 import asyncio
 import zstandard as zstd
 import time
@@ -190,6 +191,17 @@ async def _send_request_dropped(
         logger.warning(
             f"WebSocket: failed to ack dropped {request_type} for {instance_id}: {e}"
         )
+
+
+_VIEWPORT_REQUEST_TYPES = frozenset({"annotations", "centroids", "patches", "all_annotations"})
+
+
+def _valid_viewport(*coords) -> bool:
+    """All four corners present and finite numbers (bool is not a coordinate)."""
+    return all(
+        isinstance(c, (int, float)) and not isinstance(c, bool) and math.isfinite(c)
+        for c in coords
+    )
 
 
 def _frame_metadata(class_counts_by_id: Optional[Dict]) -> Dict:
@@ -614,6 +626,23 @@ async def handle_segmentation_message(
         # Process viewport requests
         x1, y1, x2, y2 = data.get("x1"), data.get("y1"), data.get("x2"), data.get("y2")
         request_type = data.get("type")
+
+        if request_type in _VIEWPORT_REQUEST_TYPES and not _valid_viewport(x1, y1, x2, y2):
+            # A malformed request, not a server fault: answer it without a traceback.
+            logger.warning(
+                f"WebSocket: {request_type} request with invalid viewport "
+                f"x1={x1!r} y1={y1!r} x2={x2!r} y2={y2!r}"
+            )
+            await websocket.send_text(json.dumps({
+                "status": "error",
+                "error": "Invalid viewport",
+                "message": "Invalid viewport: x1, y1, x2 and y2 must be numbers",
+                "error_type": "ValueError",
+                "type": request_type,
+                "instance_id": instance_id,
+                "viewport": {"x1": x1, "y1": y1, "x2": x2, "y2": y2},
+            }))
+            return
 
         if request_type == "annotations":
             use_classification = data.get("use_classification", True)
