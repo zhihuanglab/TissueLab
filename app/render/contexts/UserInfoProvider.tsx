@@ -21,7 +21,7 @@ import { initUserAssetsEndpoint, initUserEndpoint, getUserAvatarEndpoint } from 
 import { useDispatch } from 'react-redux';
 import { setUserAvatarUrl, setPreferredName, setCustomTitle, setOrganization, logoutUser } from '@/store/slices/userSlice';
 import { useGoogleOneTapLogin } from '@react-oauth/google';
-import { app } from '../config/firebase.config';
+import { app, isFirebaseConfigured } from '../config/firebase.config';
 import { getFirestoreDb } from '../config/firebaseFirestore';
 import { apiFetch } from '@/utils/common/apiFetch';
 import { useInterval } from 'react-use';
@@ -805,7 +805,7 @@ export function UserInfoProvider({ children }: { children: React.ReactNode }) {
       
       // Auto-create anonymous user in web mode if no user exists
       // Only create if there's no user at all (not even anonymous)
-      if (isWebMode() && !nowAuth.currentUser) {
+      if (isWebMode() && isFirebaseConfigured && !nowAuth.currentUser) {
         console.log('[UserInfoProvider] Web mode detected, auto-creating anonymous user');
         try {
           await signInAnonymous('auto-init');
@@ -861,7 +861,7 @@ export function UserInfoProvider({ children }: { children: React.ReactNode }) {
         }
         // In web mode, auto-create anonymous user instead of staying logged out
         // This provides seamless experience - user is always authenticated
-        if (isWebMode()) {
+        if (isWebMode() && isFirebaseConfigured) {
           console.log('[UserInfoProvider] Web mode: auto-creating anonymous user after logout');
           try {
             await signInAnonymous('auto-after-logout');
