@@ -14,15 +14,17 @@ platforms therefore use a full build, looked up in this order:
    system-wide install.
 
 Windows source checkouts only need the search path fixed up, which is all
-``configure()`` does there; ``main_windows.spec`` copies the discovered DLLs
-next to the executable and the frozen build finds them by itself.
+``configure()`` does there: it puts the vips ``bin`` first on ``PATH`` (task
+nodes started by that service inherit it) and adds it as a DLL directory.
+``main_windows.spec`` copies the discovered DLLs into ``_internal`` and the
+frozen build finds them by itself.
 
 macOS needs more: dyld resolves a leaf name against DYLD_LIBRARY_PATH, which
 is frozen at process start, so neither ``_internal/lib`` nor
 ``/opt/homebrew/lib`` is ever searched. ``configure()`` therefore imports
 pyvips itself, bound to the absolute path it found - see ``_import_pyvips``.
 
-``configure()`` leaves ``os.environ`` exactly as it found it. Task nodes
+On macOS ``configure()`` leaves ``os.environ`` exactly as it found it. Task nodes
 inherit this process's environment, and in the frozen build the libvips
 directory is ``_internal`` - every dylib the service ships. A node whose
 loader search path pointed there would bind its own ``pyexpat`` to the app's

@@ -31,7 +31,12 @@ except Exception:
 # put the full build first (TL_VIPS_DIR, vendor/, or PATH - see
 # app/core/libvips.py). Must run before pyvips is imported (app.services.load).
 from app.core.libvips import configure as _configure_libvips
-_configure_libvips()
+if _configure_libvips() is None and sys.platform in ("win32", "darwin") and not getattr(sys, "frozen", False):
+    # Without it pyvips fails to import with a bare "cannot load library" error.
+    sys.exit(
+        "libvips not found. Windows: run `python scripts/fetch_libvips.py` in app/service; "
+        "macOS: `brew install vips`. Or set TL_VIPS_DIR to an unpacked libvips (README, Quick start)."
+    )
 
 from fastapi import FastAPI
 from fastapi.exception_handlers import request_validation_exception_handler

@@ -105,7 +105,7 @@ Released as a publicly available ecosystem, TissueLab can accelerate computation
 | NVIDIA GPU | Recommended | Task nodes (the service itself runs on CPU) |
 | Docker | Engine or Desktop | Research panel ([section 4](#4-docker-and-the-research-panel)) |
 
-libvips: `brew install vips` on macOS; on Windows run `python scripts/fetch_libvips.py` in `app/service` after step 2.2.
+libvips: `brew install vips` on macOS; on Windows step 2.2 downloads it (`python scripts/fetch_libvips.py`).
 
 ### 2.2 Install
 
@@ -116,7 +116,7 @@ cd TissueLab/app
 # Electron shell + renderer
 npm install
 cd render && npm install
-cp .env.example .env.local                # local service + sign-in settings
+cp .env.example .env.local                # sign-in settings
 cd ..
 
 # Python service
@@ -124,6 +124,7 @@ cd service
 conda create -n tissuelab python=3.11
 conda activate tissuelab
 pip install -r requirements-macos.txt     # or requirements-windows.txt / requirements-linux.txt
+python scripts/fetch_libvips.py           # Windows only: the full libvips build (.svs, .ndpi, .mrxs)
 cp .env.example .env.local                # optional: add OPENAI_API_KEY for the agent
 ```
 
@@ -182,7 +183,7 @@ Set in `app/render/.env.local` (copied from `.env.example` during install).
 
 | Variable | Purpose |
 | --- | --- |
-| `PUBLIC_AI_SERVICE_API_ENDPOINT` · `PUBLIC_AI_SERVICE_SOCKET_ENDPOINT` | The local service, `http://127.0.0.1:5001/api` and `ws://127.0.0.1:5001/ws` |
+| `PUBLIC_AI_SERVICE_API_ENDPOINT` · `PUBLIC_AI_SERVICE_SOCKET_ENDPOINT` | Pin the service the app talks to. Unset by default: the app uses the port the desktop shell started the service on (5001, or the next free port when 5001 is taken), and `127.0.0.1:5001` in a plain browser. Setting them turns that fallback off |
 | `PUBLIC_COMMUNITY_API_ENDPOINT` | Hosted Community API, `https://ctrl.vlm.ai/api` |
 | `NEXT_PUBLIC_FIREBASE_*` · `NEXT_PUBLIC_GOOGLE_CLIENT_ID` | Public identifiers of the hosted TissueLab Firebase project (sign-in, profile) |
 
@@ -419,8 +420,14 @@ pyinstaller --noconfirm --clean main_windows.spec # or main_macos.spec
 ```
 
 ```bash
-# 2. Build the desktop app
-cp -r app/service/dist/TissueLab_AI app/electron/assets/TissueLab_AI
+# 2. Build the desktop app, from the repository root (step 1 ends in app/service).
+#    Remove the previous copy first: cp into an existing folder nests the new
+#    build inside it and the old one gets packaged.
+cd ../..
+rm -rf app/electron/assets/TissueLab_AI
+cp -R app/service/dist/TissueLab_AI app/electron/assets/TissueLab_AI
+# PowerShell: Remove-Item -Recurse -Force app\electron\assets\TissueLab_AI -ErrorAction Ignore
+#             Copy-Item -Recurse app\service\dist\TissueLab_AI app\electron\assets\TissueLab_AI
 cd app
 npm run build      # renderer → render/.next/standalone
 npm run dist:win   # dist/TissueLab-Setup-<version>.exe + dist/win-unpacked/
