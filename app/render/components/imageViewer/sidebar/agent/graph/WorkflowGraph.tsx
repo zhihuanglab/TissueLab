@@ -5114,6 +5114,8 @@ export const WorkflowGraph: React.FC = () => {
         onExpand={() => setGraphExpanded(true)}
         runningId={runningId}
         progressById={runtimeNodeProgressById}
+        subStagesById={runtimeNodeSubStagesById}
+        completedIds={completedIds}
       />
 
       {/* Expanded: full editable graph in a popup, laid out horizontally. */}

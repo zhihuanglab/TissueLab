@@ -56,6 +56,7 @@ from app.utils import resolve_path
 from app.utils.bundle import filter_catalog_for_current_platform as service_filter_catalog
 from app.utils.bundle import generate_install_events as service_generate_install_events
 from app.utils.bundle import resolve_download_url as service_resolve_download_url
+from app.utils.bundle import bundle_downloadable as service_bundle_downloadable
 from app.utils.bundle import find_bundle as service_find_bundle
 from app.utils.bundle import assert_gcs_uri_in_catalog as service_assert_gcs_uri_in_catalog
 from app.utils.bundle import load_catalog as service_load_catalog
@@ -228,7 +229,7 @@ def get_bundle_download_url(payload: dict = Body(...)):
 
     Plain JSON (not the app envelope) — the renderer's node installer reads
     ``download_url`` straight off the body; HTTP 404 when the catalog has no
-    bundle for that platform.
+    bundle for that platform or its archive cannot be downloaded.
     """
     model_name = (payload.get("model_name") or "").strip()
     platform = (payload.get("platform") or "").strip()
@@ -240,6 +241,10 @@ def get_bundle_download_url(payload: dict = Body(...)):
     res = service_resolve_download_url(bundle.get("gcs_uri", ""), filename=bundle.get("filename"))
     if res.get("status") != "success":
         return JSONResponse(status_code=500, content={"success": False, "message": res.get("message", "Failed to resolve URL")})
+    # A catalog entry whose archive is not public would only fail later as a
+    # broken multi-GB download; answer like a missing bundle instead.
+    if service_bundle_downloadable(res["signed_url"]) is False:
+        return JSONResponse(status_code=404, content={"success": False, "message": f"The {model_name} installer is not published yet"})
     return JSONResponse(content={
         "success": True,
         "download_url": res["signed_url"],

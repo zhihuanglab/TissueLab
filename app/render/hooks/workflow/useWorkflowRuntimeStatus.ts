@@ -16,7 +16,7 @@ import {
   updateExecutionToWorkflowIdMap,
   clearWorkflowCompletionHints,
 } from "@/store/slices/chat/workflowSlice";
-import { runWorkflowCompletionShared } from "@/utils/agent/workflow/completionSideEffects";
+import { runWorkflowCompletionShared, workflowFinishedNotice } from "@/utils/agent/workflow/completionSideEffects";
 import {
   buildWorkflowCompletionResult,
   createWorkflowCompletionWaiterRegistry,
@@ -39,6 +39,17 @@ import { useDispatch, useSelector } from "react-redux";
 export type { WorkflowCompletionResult };
 
 type WorkflowStep = { model: string };
+
+/**
+ * Success twin of the "Workflow failed." toast, for the same direct runs: a
+ * caller waiting on the run reports its own outcome. Called once per
+ * completion, by the invocation that finalized it.
+ */
+function announceDirectSuccess(result: WorkflowCompletionResult, direct: boolean) {
+  if (!direct || !result.success) return;
+  const { title, description } = workflowFinishedNotice(store.getState);
+  toast.success(title, description ? { description } : undefined);
+}
 
 /** Double-Stop / already-settled backend message → unlock optimistic Cancelling. */
 function isAlreadyIdleStopError(message: unknown) {
@@ -241,6 +252,7 @@ export const useWorkflowRuntimeStatus = () => {
             toast.error(result.errorMessage || "Workflow failed.");
           }
           closeStatusStream();
+          const direct = completionWaitersRef.current.pendingCount() === 0;
           void (async () => {
             const didRun = await runWorkflowCompletionShared(dispatch, store.getState, {
               success: result.success,
@@ -250,6 +262,7 @@ export const useWorkflowRuntimeStatus = () => {
             // release batch waiters before reload finishes.
             if (didRun) {
               settleCompletionWaiters(result);
+              announceDirectSuccess(result, direct);
             }
           })();
         }
@@ -280,7 +293,8 @@ export const useWorkflowRuntimeStatus = () => {
           finalStatus: failedNodes.length === 0 ? WorkflowStatus.Completed : WorkflowStatus.Error,
           nodeStatus: snap,
         });
-        if (!result.success && completionWaitersRef.current.pendingCount() === 0) {
+        const direct = completionWaitersRef.current.pendingCount() === 0;
+        if (!result.success && direct) {
           toast.error(result.errorMessage || "Workflow failed.");
         }
         void (async () => {
@@ -289,6 +303,7 @@ export const useWorkflowRuntimeStatus = () => {
           });
           if (didRun) {
             settleCompletionWaiters(result);
+            announceDirectSuccess(result, direct);
           }
         })();
         return;
@@ -569,7 +584,8 @@ export const useWorkflowRuntimeStatus = () => {
       finalStatus: finalStatus ?? (inferredOk ? WorkflowStatus.Completed : WorkflowStatus.Error),
       nodeStatus: snap,
     });
-    if (result.finalStatus === WorkflowStatus.Error && !result.success && completionWaitersRef.current.pendingCount() === 0) {
+    const direct = completionWaitersRef.current.pendingCount() === 0;
+    if (result.finalStatus === WorkflowStatus.Error && !result.success && direct) {
       toast.error(result.errorMessage || "Workflow failed.");
     }
     void (async () => {
@@ -578,6 +594,7 @@ export const useWorkflowRuntimeStatus = () => {
       });
       if (didRun) {
         settleCompletionWaiters(result);
+        announceDirectSuccess(result, direct);
       } else if (store.getState().workflow.isRunning) {
         // Primary path still holds the lock — allow another reconcile tick later.
         reconcileFiredRef.current = false;
