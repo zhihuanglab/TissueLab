@@ -3,7 +3,7 @@
 import React from "react"
 import { Maximize2 } from "lucide-react"
 import { registryNodes } from "@/utils/agent/graph/constants"
-import type { GraphConnection, GraphNode } from "@/types/graph.types"
+import type { GraphConnection, GraphNode, SubStage } from "@/types/graph.types"
 
 /**
  * Compact horizontal overview of the workflow chain rendered as a row of DOTS:
@@ -23,6 +23,29 @@ export interface WorkflowChainStripProps {
   runningId?: string | null
   /** Runtime progress 0–100 per node id; falls back to node.progress. */
   progressById?: Record<string, number>
+  /** Step bars per node id. A multi-step node has no single progress value. */
+  subStagesById?: Record<string, SubStage[]>
+  completedIds?: Set<string>
+}
+
+/**
+ * Fill level of a node's dot. A multi-step node (segmentation + embedding, …)
+ * only reports its steps, so the dot is their mean — the same steps the panel
+ * below lists, and full exactly when every one of them is Processed.
+ */
+export function chainNodeProgress(
+  node: GraphNode,
+  progressById?: Record<string, number>,
+  subStagesById?: Record<string, SubStage[]>,
+  completedIds?: Set<string>,
+): number {
+  if (completedIds?.has(node.id)) return 100
+  const stages = subStagesById?.[node.id] ?? node.subStages
+  const raw =
+    stages && stages.length > 0
+      ? stages.reduce((sum, s) => sum + Math.max(0, Math.min(100, s.progress ?? 0)), 0) / stages.length
+      : progressById?.[node.id] ?? node.progress ?? 0
+  return Math.max(0, Math.min(100, raw))
 }
 
 function orderedChain(nodes: GraphNode[], connections: GraphConnection[]): GraphNode[] {
@@ -57,6 +80,8 @@ const WorkflowChainStrip: React.FC<WorkflowChainStripProps> = ({
   onExpand,
   runningId,
   progressById,
+  subStagesById,
+  completedIds,
 }) => {
   const chain = React.useMemo(() => orderedChain(nodes, connections), [nodes, connections])
   const modelCount = chain.filter((n) => n.kind === "model").length
@@ -101,8 +126,7 @@ const WorkflowChainStrip: React.FC<WorkflowChainStripProps> = ({
           const label = n.label || meta?.displayName || n.modelId || "Node"
           const isSelected = selectedId === n.id
           const isRun = !!runningId && runningId === n.id
-          const pctRaw = progressById?.[n.id] ?? n.progress ?? 0
-          const pct = Math.max(0, Math.min(100, pctRaw))
+          const pct = chainNodeProgress(n, progressById, subStagesById, completedIds)
 
           return (
             <React.Fragment key={n.id}>

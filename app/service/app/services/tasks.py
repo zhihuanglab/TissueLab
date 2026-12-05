@@ -4245,6 +4245,14 @@ async def generate_node_status_events(uid: str = None):
                 elif user_status['status'] == 'error':
                     current_statuses['_workflow_status'] = 'error'
                     current_statuses['_error'] = user_status.get('error', 'Unknown error')
+                    # Per-node statuses too: a node that fails and ends the run in
+                    # one scheduler pass never shows its -1 in a running frame, and
+                    # the client marks the failed node from this one.
+                    node_status = user_status.get('node_status', {})
+                    node_progress = user_status.get('node_progress', {})
+                    for node_name, status in node_status.items():
+                        current_statuses[node_name] = status
+                        current_progress[node_name] = node_progress.get(node_name, 0)
 
             elif uid:
                 # Authenticated but no per-user entry yet — idle.
@@ -4421,9 +4429,26 @@ async def generate_node_status_events(uid: str = None):
                                 current_statuses, current_progress
                             )
                         else:
-                            out_status = current_statuses
+                            # current_statuses was read at the top of this pass; the
+                            # run can end later in the same pass. Then it is still a
+                            # running snapshot: no _error and no final node statuses,
+                            # and the client shows a generic failure. Take them from
+                            # the record that ended the run.
+                            record = user_workflow_status[uid]
+                            out_status = dict(current_statuses)
+                            out_status['_workflow_status'] = user_status
+                            if user_status == 'error':
+                                out_status['_error'] = record.get('error', 'Unknown error')
+                            record_progress = record.get('node_progress', {})
+                            for node_name, status in (record.get('node_status') or {}).items():
+                                if str(node_name).startswith('_'):
+                                    continue
+                                out_status[node_name] = status
+                                current_progress[node_name] = record_progress.get(
+                                    node_name, current_progress.get(node_name, 0)
+                                )
                             terminal_progress = build_workflow_complete_progress(
-                                current_statuses, current_progress, user_status=user_status
+                                out_status, current_progress, user_status=user_status
                             )
                         payload = {
                             'node_status': out_status,

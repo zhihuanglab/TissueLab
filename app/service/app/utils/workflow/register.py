@@ -11,8 +11,9 @@ import subprocess
 import json
 import logging
 import shutil
+import threading
 import traceback
-from typing import Dict, Optional, List, Tuple
+from typing import Dict, Optional, List, Set, Tuple
 import socket as _socket
 from datetime import datetime, timedelta
 import shlex
@@ -332,25 +333,120 @@ def _bind_port(port: int) -> Optional[socket.socket]:
         return None
 
 
-def _reserve_port(preferred: Optional[int] = None, start_port: int = 8001,
-                  max_tries: int = 100) -> Tuple[Optional[int], Optional[socket.socket]]:
-    """Claim a port and keep holding it until the node is about to bind.
+# Ports handed to a node that is not yet listening on them. The reservation
+# socket has to be closed before the node can bind, and a node can spend
+# seconds importing torch before it does; without this table a concurrent start
+# finds the port free in that gap and launches a second node on it.
+# port -> {"owner": token, "proc": Popen or None, "handoff": bool}
+# A claim ends when its owner releases it or its process has exited. A
+# "handoff" claim (auto-activation's batch reservation) is meant for the start
+# that asks for that exact port, so only an explicit request may take it over.
+_PORT_CLAIMS: Dict[int, Dict] = {}
+_PORT_CLAIMS_LOCK = threading.Lock()
 
-    Probing with a bind that is released right away leaves the port free for
-    the seconds a node needs to boot, so two concurrent starts can hand the
-    same port to two nodes: one of them fails to bind, and its readiness probe
-    then connects to the *other* node's listener and reports it ready.
+
+def _claim_blocks(port: int, owner: object, preferred: bool) -> bool:
+    """Whether a live claim by someone else keeps ``owner`` off ``port``. Call under the lock."""
+    claim = _PORT_CLAIMS.get(port)
+    if claim is None or claim["owner"] is owner:
+        return False
+    proc = claim.get("proc")
+    if proc is not None and proc.poll() is not None:
+        del _PORT_CLAIMS[port]  # its node has exited
+        return False
+    return not (preferred and claim.get("handoff"))
+
+
+def _reserve_port(preferred: Optional[int] = None, start_port: int = 8001,
+                  max_tries: int = 100, owner: Optional[object] = None,
+                  handoff: bool = False,
+                  skip: Optional[Set[int]] = None) -> Tuple[Optional[int], Optional[socket.socket]]:
+    """Pick a free port, bind it, and record it as claimed by ``owner``.
+
+    The returned socket holds the port until the node is about to bind; the
+    claim keeps other starts in this service off it after that, until
+    ``_settle_port_claim`` (node confirmed listening, or exited). ``skip``
+    ports are never picked by the scan.
     """
-    if preferred is not None:
-        sock = _bind_port(int(preferred))
-        if sock is not None:
-            return int(preferred), sock
-        start_port = int(preferred) + 1
-    for candidate in range(start_port, start_port + max_tries):
-        sock = _bind_port(candidate)
-        if sock is not None:
-            return candidate, sock
+    owner = owner if owner is not None else object()
+    with _PORT_CLAIMS_LOCK:
+        candidates: List[Tuple[int, bool]] = []
+        if preferred is not None:
+            candidates.append((int(preferred), True))
+            start_port = int(preferred) + 1
+        candidates.extend((p, False) for p in range(start_port, start_port + max_tries)
+                          if not skip or p not in skip)
+        for candidate, is_preferred in candidates:
+            if _claim_blocks(candidate, owner, is_preferred):
+                continue
+            sock = _bind_port(candidate)
+            if sock is not None:
+                _PORT_CLAIMS[candidate] = {"owner": owner, "proc": None, "handoff": handoff}
+                return candidate, sock
     return None, None
+
+
+def _attach_port_claim(port: int, owner: object, proc: subprocess.Popen) -> None:
+    """Tie the claim to the node process so it lapses if the node exits."""
+    with _PORT_CLAIMS_LOCK:
+        claim = _PORT_CLAIMS.get(port)
+        if claim is not None and claim["owner"] is owner:
+            claim["proc"] = proc
+
+
+def _release_port_claim(port: Optional[int], owner: object) -> None:
+    if port is None:
+        return
+    with _PORT_CLAIMS_LOCK:
+        claim = _PORT_CLAIMS.get(port)
+        if claim is not None and claim["owner"] is owner:
+            del _PORT_CLAIMS[port]
+
+
+def _settle_port_claim(port: Optional[int], owner: object,
+                       proc: Optional[subprocess.Popen], ready: bool) -> None:
+    """Drop the claim once the node holds the port itself or will never bind it.
+
+    A node that is still starting after the readiness timeout keeps its claim
+    (tied to its process), since it may still bind the port later.
+    """
+    if ready or proc is None or proc.poll() is not None:
+        _release_port_claim(port, owner)
+
+
+def _listener_owned_by(proc: subprocess.Popen, port: int) -> Optional[bool]:
+    """Whether ``proc`` or one of its descendants is listening on ``port``.
+
+    None when it cannot be told (psutil missing, access denied, or any other
+    error); callers then fall back to a plain connect. Descendants count
+    because launchers (PyInstaller bootloaders, `arch`, uvicorn supervisors)
+    bind in a child.
+    """
+    try:
+        import psutil  # type: ignore
+    except ImportError:
+        return None
+    try:
+        try:
+            root = psutil.Process(proc.pid)
+            procs = [root] + root.children(recursive=True)
+        except psutil.NoSuchProcess:
+            return False
+        unknown = False
+        for p in procs:
+            try:
+                conns = p.net_connections(kind="inet") if hasattr(p, "net_connections") else p.connections(kind="inet")
+            except psutil.NoSuchProcess:
+                continue
+            except psutil.Error:
+                unknown = True
+                continue
+            for c in conns:
+                if c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.port == int(port):
+                    return True
+        return None if unknown else False
+    except Exception:
+        return None
 
 
 def _rosetta_prefix(python_exec: str) -> List[str]:
@@ -656,100 +752,148 @@ def create_custom_node_env(
         except subprocess.CalledProcessError as e:
             return {"status": "fail", "message": f"Install dependencies failed: {e}", "log_path": log_path}
 
-    # 3. pick a port (explicit or free) and hold it until the node takes over
+    # 3. pick a port (explicit or free) and hold it until the node takes over.
+    # The claim keeps other starts in this process off the port from here until
+    # the node is confirmed listening on it or has exited (see _PORT_CLAIMS).
+    port_claim = object()
     if port is not None:
-        chosen, port_holder = _reserve_port(preferred=port)
+        chosen, port_holder = _reserve_port(preferred=port, owner=port_claim)
         if chosen is None:
             return {"status": "fail", "message": f"Requested port {port} is not available and no free port was found", "log_path": log_path}
         port = chosen
     else:
-        port, port_holder = _reserve_port()
+        port, port_holder = _reserve_port(owner=port_claim)
         if port is None:
             return {"status": "fail", "message": "No available port", "log_path": log_path}
 
-    # 4. start the service (detect mode: executable vs python script)
+    proc: Optional[subprocess.Popen] = None
+    ready = False
+    try:
+        # 4. start the service (detect mode: executable vs python script)
 
-    def _build_cmd(path: str, p: int) -> List[str]:
-        try:
-            if os.path.isfile(path) and os.access(path, os.X_OK) and not path.lower().endswith('.py'):
-                # Compiled binary or executable script
-                return arch_prefix + [path, "--port", str(p), "--name", model_name]
-        except Exception:
-            pass
-        # Default: run as python script
-        return arch_prefix + [python_exec, path, "--port", str(p), "--name", model_name]
-
-    cmd = _build_cmd(service_path, port)
-    # Prefer the service file's directory as working dir; fallback to dependency folder or current dir
-    working_dir = os.path.dirname(service_path) or (os.path.dirname(dependency_path) if dependency_path else ".")
-    # Reuse existing log file handle if available; else open a new one
-    if log_file_handle is None:
-        log_file_handle = open(log_path, "a")
-    env_vars = _isolated_child_env()
-    env_vars["PYTHONUNBUFFERED"] = "1"
-    env_vars["CUDA_VISIBLE_DEVICES"] = "0"
-    if not is_executable_mode:
-        # Ensure env's bin is first on PATH
-        if is_windows:
-            env_dirs = [
-                env_path,
-                os.path.join(env_path, "CodingAgent"),
-                os.path.join(env_path, "Library", "bin"),
-            ]
-            env_vars["PATH"] = ";".join(env_dirs + [env_vars.get('PATH', '')])
-            env_vars["CONDA_PREFIX"] = env_path
-        else:
-            env_bin = os.path.join(env_path, "bin")
-            env_vars["PATH"] = f"{env_bin}:{env_vars.get('PATH','')}"
-            env_vars["CONDA_PREFIX"] = env_path
-    port_holder.close()  # release it the instant before the node binds
-    proc = subprocess.Popen(cmd, cwd=working_dir, stdout=log_file_handle, stderr=log_file_handle, env=env_vars)
-    # Record to registry immediately but mark not ready yet; avoid reporting as running until ready
-    composite_key = f"{env_name}::{model_name}"
-    CUSTOM_NODE_SERVICE_REGISTRY[composite_key] = {
-        "port": port,
-        "process": proc,
-        "model_name": model_name,
-        "env_name": env_name,
-        "log_path": log_path,
-        "ready": False,
-        "activation_complete": False,
-    }
-
-    def _wait_for_listen(p: subprocess.Popen, target_port: int, timeout: float = 12.0) -> bool:
-        start = time.time()
-        while time.time() - start < timeout:
-            # If process died, stop waiting
-            if p.poll() is not None:
-                return False
-            # Try TCP connect
+        def _build_cmd(path: str, p: int) -> List[str]:
             try:
-                s = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
-                s.settimeout(0.5)
-                s.connect(("127.0.0.1", int(target_port)))
-                s.close()
-                # A dead process cannot be the one listening: something else
-                # holds this port, so the node is not up.
-                return p.poll() is None
+                if os.path.isfile(path) and os.access(path, os.X_OK) and not path.lower().endswith('.py'):
+                    # Compiled binary or executable script
+                    return arch_prefix + [path, "--port", str(p), "--name", model_name]
             except Exception:
                 pass
-            time.sleep(0.3)
-        return False
+            # Default: run as python script
+            return arch_prefix + [python_exec, path, "--port", str(p), "--name", model_name]
 
-    ready = _wait_for_listen(proc, port, timeout=120.0)
-    if not ready:
-        # If process died, attempt a one-time restart on a new port; otherwise, report failure
-        try:
-            if proc.poll() is not None:
-                alt_port, port_holder = _reserve_port(start_port=int(port) + 1)
-                if alt_port is None:
-                    alt_port, port_holder = _reserve_port()
-                if alt_port is None:
-                    return {"status": "fail", "message": f"Failed to start service; no fallback port available", "log_path": log_path}
-                port = alt_port
-                cmd = _build_cmd(service_path, port)
-                port_holder.close()
-                proc = subprocess.Popen(cmd, cwd=working_dir, stdout=log_file_handle, stderr=log_file_handle, env=env_vars)
+        cmd = _build_cmd(service_path, port)
+        # Prefer the service file's directory as working dir; fallback to dependency folder or current dir
+        working_dir = os.path.dirname(service_path) or (os.path.dirname(dependency_path) if dependency_path else ".")
+        # Reuse existing log file handle if available; else open a new one
+        if log_file_handle is None:
+            log_file_handle = open(log_path, "a")
+        env_vars = _isolated_child_env()
+        env_vars["PYTHONUNBUFFERED"] = "1"
+        env_vars["CUDA_VISIBLE_DEVICES"] = "0"
+        if not is_executable_mode:
+            # Ensure env's bin is first on PATH
+            if is_windows:
+                env_dirs = [
+                    env_path,
+                    os.path.join(env_path, "CodingAgent"),
+                    os.path.join(env_path, "Library", "bin"),
+                ]
+                env_vars["PATH"] = ";".join(env_dirs + [env_vars.get('PATH', '')])
+                env_vars["CONDA_PREFIX"] = env_path
+            else:
+                env_bin = os.path.join(env_path, "bin")
+                env_vars["PATH"] = f"{env_bin}:{env_vars.get('PATH','')}"
+                env_vars["CONDA_PREFIX"] = env_path
+        port_holder.close()  # release it the instant before the node binds
+        proc = subprocess.Popen(cmd, cwd=working_dir, stdout=log_file_handle, stderr=log_file_handle, env=env_vars)
+        _attach_port_claim(port, port_claim, proc)
+        # Record to registry immediately but mark not ready yet; avoid reporting as running until ready
+        composite_key = f"{env_name}::{model_name}"
+        CUSTOM_NODE_SERVICE_REGISTRY[composite_key] = {
+            "port": port,
+            "process": proc,
+            "model_name": model_name,
+            "env_name": env_name,
+            "log_path": log_path,
+            "ready": False,
+            "activation_complete": False,
+        }
+
+        def _wait_for_listen(p: subprocess.Popen, target_port: int, timeout: float = 12.0) -> bool:
+            start = time.time()
+            while time.time() - start < timeout:
+                # If process died, stop waiting
+                if p.poll() is not None:
+                    return False
+                # Try TCP connect
+                try:
+                    s = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+                    s.settimeout(0.5)
+                    s.connect(("127.0.0.1", int(target_port)))
+                    s.close()
+                except Exception:
+                    time.sleep(0.3)
+                    continue
+                # Something accepts on the port; it only counts if it is this
+                # node. Another process can hold it (e.g. something outside the
+                # TaskNode claims took it while this node was still importing).
+                owned = _listener_owned_by(p, target_port)
+                if owned is True:
+                    return True
+                if owned is None:
+                    # Cannot tell who listens: a dead process cannot be the one
+                    # listening, so the node is only up if it is still alive.
+                    return p.poll() is None
+                # This node can never bind a port another process listens on.
+                # Stop it now so the restart below moves it to a free port,
+                # rather than waiting out the timeout (a node that survives its
+                # bind error would otherwise be left running with no listener).
+                logger.warning(
+                    f"[create_custom_node_env] {model_name}: port {target_port} is held by another "
+                    f"process, not pid {p.pid}; stopping the node to restart it on another port"
+                )
+                _kill_process_tree(p.pid)
+                try:
+                    p.wait(timeout=10)
+                except Exception:
+                    pass
+                return False
+            return False
+
+        ready = _wait_for_listen(proc, port, timeout=120.0)
+        if not ready:
+            # If process died, attempt a one-time restart on a new port; otherwise, report failure
+            try:
+                if proc.poll() is not None:
+                    _release_port_claim(port, port_claim)  # its node is gone
+                    alt_port, port_holder = _reserve_port(start_port=int(port) + 1, owner=port_claim)
+                    if alt_port is None:
+                        alt_port, port_holder = _reserve_port(owner=port_claim)
+                    if alt_port is None:
+                        return {"status": "fail", "message": f"Failed to start service; no fallback port available", "log_path": log_path}
+                    port = alt_port
+                    cmd = _build_cmd(service_path, port)
+                    port_holder.close()
+                    proc = subprocess.Popen(cmd, cwd=working_dir, stdout=log_file_handle, stderr=log_file_handle, env=env_vars)
+                    _attach_port_claim(port, port_claim, proc)
+                    CUSTOM_NODE_SERVICE_REGISTRY[composite_key] = {
+                        "port": port,
+                        "process": proc,
+                        "model_name": model_name,
+                        "env_name": env_name,
+                        "log_path": log_path,
+                        "ready": False,
+                        "activation_complete": False,
+                    }
+                    # Allow up to 120s for restart as well
+                    ready = _wait_for_listen(proc, port, timeout=120.0)
+                # else: still starting; proceed without killing (treat as not ready)
+            except Exception:
+                pass
+
+        # If still not ready after attempts, return failure so caller/SSE can report 'failed'
+        if not ready:
+            try:
                 CUSTOM_NODE_SERVICE_REGISTRY[composite_key] = {
                     "port": port,
                     "process": proc,
@@ -757,43 +901,29 @@ def create_custom_node_env(
                     "env_name": env_name,
                     "log_path": log_path,
                     "ready": False,
-                    "activation_complete": False,
+                    "activation_complete": True,
                 }
-                # Allow up to 120s for restart as well
-                ready = _wait_for_listen(proc, port, timeout=120.0)
-            # else: still starting; proceed without killing (treat as not ready)
-        except Exception:
-            pass
+            except Exception:
+                pass
+            return {"status": "fail", "message": "Failed to start service within timeout", "log_path": log_path}
 
-    # If still not ready after attempts, return failure so caller/SSE can report 'failed'
-    if not ready:
-        try:
-            CUSTOM_NODE_SERVICE_REGISTRY[composite_key] = {
-                "port": port,
-                "process": proc,
-                "model_name": model_name,
-                "env_name": env_name,
-                "log_path": log_path,
-                "ready": False,
-                "activation_complete": True,
-            }
-        except Exception:
-            pass
-        return {"status": "fail", "message": "Failed to start service within timeout", "log_path": log_path}
+        # 5. record to registry final state; mark ready based on readiness check
+        composite_key = f"{env_name}::{model_name}"
+        CUSTOM_NODE_SERVICE_REGISTRY[composite_key] = {
+            "port": port,
+            "process": proc,
+            "model_name": model_name,
+            "env_name": env_name,
+            "log_path": log_path,
+            "ready": bool(ready),
+            "activation_complete": True,
+        }
 
-    # 5. record to registry final state; mark ready based on readiness check
-    composite_key = f"{env_name}::{model_name}"
-    CUSTOM_NODE_SERVICE_REGISTRY[composite_key] = {
-        "port": port,
-        "process": proc,
-        "model_name": model_name,
-        "env_name": env_name,
-        "log_path": log_path,
-        "ready": bool(ready),
-        "activation_complete": True,
-    }
-
-    return {"status": "success", "env_name": env_name, "port": port, "log_path": log_path}
+        return {"status": "success", "env_name": env_name, "port": port, "log_path": log_path}
+    finally:
+        if port_holder is not None:
+            port_holder.close()  # no-op once the node has been launched
+        _settle_port_claim(port, port_claim, proc, ready)
 
 
 def check_remote_node_health(remote_host: str, port: int, timeout: float = 5.0) -> Tuple[bool, str]:
@@ -1158,6 +1288,8 @@ def list_custom_node_services(skip_health_checks: bool = False) -> dict:
                     _s.settimeout(1.0)
                     _s.connect(("127.0.0.1", int(info["port"])))
                     _s.close()
+                    if _listener_owned_by(proc, int(info["port"])) is False:
+                        raise OSError("port is held by another process")
                     # Port is now reachable — fix the ready flag so future calls skip this probe
                     logger.info(f"[list_custom_node_services] LOCAL NODE RECOVERY: {key} ({info.get('model_name')}) port {info['port']} is reachable — setting ready=True")
                     if key in CUSTOM_NODE_SERVICE_REGISTRY:

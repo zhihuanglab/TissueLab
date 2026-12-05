@@ -22,7 +22,7 @@ from app.services.workflow.events import (
     unregister_execution_waiter,
 )
 from app.services.workflow.runtime import workflow_executions
-from app.services.workflow.status import ACTIVE_STATUSES, TERMINAL_STATUSES, is_active_status
+from app.services.workflow.status import ACTIVE_STATUSES, TERMINAL_STATUSES, is_active_status, is_cancelling_status
 from app.services.workflow.ui_state import user_workflow_status
 
 logger = logging.getLogger(__name__)
@@ -79,6 +79,8 @@ class BatchJob:
     finished_at: Optional[float] = None
     auth_header: Optional[str] = None
     abort_requested: bool = False
+    # Waiting for the user's own (viewer) run to end before starting the next item.
+    waiting_for_own_run: bool = False
     worker_task: Optional[asyncio.Task] = field(default=None, repr=False)
 
 
@@ -354,6 +356,25 @@ def _get_workflow_executions() -> Dict[str, Any]:
     return workflow_executions
 
 
+def _execution_failure(execution_id: Optional[str]) -> Optional[str]:
+    """Why an execution failed, as its first failed node reported it.
+
+    Each failed task keeps the node's own message; nodes after it are only
+    cancelled ("Dependency task failed"), so the earliest failed task is the
+    cause. None when the execution is gone or no task recorded a reason.
+    """
+    execution = _get_workflow_executions().get(execution_id) if execution_id else None
+    tasks = getattr(execution, "tasks", None) or {}
+    failed = [
+        t for t in tasks.values()
+        if getattr(t, "status", None) == "failed" and str(getattr(t, "error", "") or "").strip()
+    ]
+    if not failed:
+        return None
+    first = min(failed, key=lambda t: getattr(t, "completed_at", None) or float("inf"))
+    return f"{first.node_name}: {str(first.error).strip()}"
+
+
 async def _wait_execution_terminal(execution_id: str, job: BatchJob) -> str:
     """Wait until the execution leaves queued/running/cancelling. Returns terminal status.
 
@@ -391,6 +412,46 @@ async def _wait_execution_terminal(execution_id: str, job: BatchJob) -> str:
         unregister_execution_waiter(execution_id, wake)
 
 
+# How long a batch item waits for the person's own run before taking over.
+# A viewer run (a tissue run on a large slide) can take half an hour; past
+# this it is taken for a leftover and cancelled, as before.
+OWN_RUN_WAIT_SECONDS = 45 * 60
+# Own runs waited for per start: a few is plenty; more means something keeps starting them.
+OWN_RUN_WAITS = 5
+
+
+async def _wait_for_own_run(job: BatchJob) -> bool:
+    """Wait for the user's running (not cancelling) workflow to end.
+
+    Returns True when there was one and it ended (or is gone), so the start
+    can simply be retried; False when there is nothing to wait for, the wait
+    ran out, or Stop was pressed.
+    """
+    from app.services.workflow.runtime import user_active_executions
+
+    execution_id = user_active_executions.get(job.uid)
+    execution = _get_workflow_executions().get(execution_id) if execution_id else None
+    status = getattr(execution, "status", None)
+    if not execution_id or not is_active_status(status) or is_cancelling_status(status):
+        return False
+    logger.info("[batch] %s waits for uid=%s's own run %s", job.id, job.uid, execution_id)
+    deadline = time.monotonic() + OWN_RUN_WAIT_SECONDS
+    # While set, Stop on the batch must not cancel that run: it is not the batch's.
+    job.waiting_for_own_run = True
+    try:
+        while not job.abort_requested:
+            execution = _get_workflow_executions().get(execution_id)
+            if execution is None or not is_active_status(getattr(execution, "status", None)):
+                return True
+            if time.monotonic() > deadline:
+                logger.warning("[batch] %s gave up waiting for run %s", job.id, execution_id)
+                return False
+            await asyncio.sleep(2.0)
+        return False
+    finally:
+        job.waiting_for_own_run = False
+
+
 async def _run_batch(job: BatchJob) -> None:
     try:
         # while + next-queued so append_batch can add items mid-run.
@@ -420,8 +481,23 @@ async def _run_batch(job: BatchJob) -> None:
                 body = dict(payload)
                 body.pop("force_override", None)
                 result = await _call_start_workflow(body, job.uid, job.auth_header)
-                # Conflict with a leftover active/cancelling run: join cancel once, then retry.
                 err_msg = str(result.get("error") or "")
+                # The person's own run is going (one they started in the viewer):
+                # wait for it to end rather than cancel it, then start this one.
+                # Again if they started another in the moment between.
+                waits = 0
+                while (
+                    not result.get("success")
+                    and result.get("code") == 409
+                    and not job.abort_requested
+                    and "already has a workflow" in err_msg.lower()
+                    and waits < OWN_RUN_WAITS
+                    and await _wait_for_own_run(job)
+                ):
+                    waits += 1
+                    result = await _call_start_workflow(body, job.uid, job.auth_header)
+                    err_msg = str(result.get("error") or "")
+                # Conflict with a leftover active/cancelling run: join cancel once, then retry.
                 if (
                     not result.get("success")
                     and result.get("code") == 409
@@ -509,7 +585,8 @@ async def _run_batch(job: BatchJob) -> None:
                 job,
                 item,
                 phase="runtime",
-                message=f"Workflow ended with status '{terminal}'.",
+                message=_execution_failure(execution_id)
+                or f"Workflow ended with status '{terminal}'.",
             ):
                 break
 
@@ -676,7 +753,11 @@ async def stop_batch(uid: str) -> Dict[str, Any]:
     # outcome is informational only (do not 500 the batch stop).
     stop_result: Dict[str, Any] = {"success": True}
     try:
-        stop_result = await _call_stop_workflow(uid) or {"success": True}
+        # Waiting on the user's own run: that run is not the batch's to cancel.
+        if job.waiting_for_own_run:
+            stop_result = {"success": True, "message": "Batch abort requested while waiting for the user's own run"}
+        else:
+            stop_result = await _call_stop_workflow(uid) or {"success": True}
         err = str(stop_result.get("error") or "")
         # Abort already requested — no live execution is success, not failure.
         if stop_result.get("success") is False and "no running workflow" in err.lower():

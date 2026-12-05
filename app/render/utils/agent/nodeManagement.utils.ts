@@ -63,7 +63,7 @@ export async function downloadNodeForElectron(
     } catch (err: any) {
       const status = err?.response?.status
       if (status === 404) {
-        toast.info('No bundle available for your platform yet')
+        toast.info(`No installer for ${node} is published yet. Set it up with "Activate manually" in its ⋯ menu.`)
         setInstalling(prev => { const { [node]: _, ...rest } = prev; return rest })
         return
       }
