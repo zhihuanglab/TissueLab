@@ -1,11 +1,12 @@
 import asyncio
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 from fastapi import Request
 from fastapi.responses import Response
 
 from app.config.path_config import (
     STORAGE_ROOT,
+    PUBLIC_DATA_PATH,
     authorize_storage_read_path,
     get_restricted_access_mode,
     is_local_desktop_path,
@@ -63,6 +64,45 @@ def guard_write_path(
             request_id=request_id(request),
         )
     return authorize_read_or_response(request, path, operation=operation)
+
+
+def guard_classifier_saves(
+    request: Request,
+    paths: List[str],
+    operation: str,
+) -> Optional[Response]:
+    """Deny a run that saves a classifier where the user can't write.
+
+    A workflow's ``save_classifier_path(s)`` are written by the tasknode after
+    training, so the start routes must check them as writes up front: Samples
+    and other users' trees are refused by :func:`guard_write_path`. One more
+    case it lets through: reads follow a link into the public data root
+    (outside storage), and a save must not, or the run retrains the shared copy.
+    """
+    if not paths:
+        return None
+    from app.utils import resolve_path
+
+    def under(candidate: str, root: str) -> bool:
+        candidate, root = os.path.normcase(candidate), os.path.normcase(root)
+        return candidate == root or candidate.startswith(root.rstrip(os.sep) + os.sep)
+
+    storage = os.path.realpath(STORAGE_ROOT)
+    public = os.path.realpath(PUBLIC_DATA_PATH)
+    public_abs = os.path.abspath(PUBLIC_DATA_PATH)
+    for path in paths:
+        absolute = os.path.abspath(resolve_path(path))
+        real = os.path.realpath(absolute)
+        if under(real, public) and not under(real, storage) and not under(absolute, public_abs):
+            return permission_denied_response(
+                access_mode="samples",
+                operation=operation,
+                request_id=request_id(request),
+            )
+        _, denied = guard_write_path(request, path, operation)
+        if denied is not None:
+            return denied
+    return None
 
 
 def guard_instance_owner(

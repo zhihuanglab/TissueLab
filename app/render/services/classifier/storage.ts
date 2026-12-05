@@ -14,17 +14,31 @@ export type SaveClassifierFileBody = {
   empty_if_missing_source?: boolean
   /** Raw bytes as base64; ignored when `copy_from_path` is set. Omit / null / "" → empty file. */
   content_base64?: string | null
-  /** When true, the server returns a wrapped error (code 409) instead of overwriting if `path` exists. */
+  /** Never overwrite a non-empty file at `path`: the server saves under a free
+   *  "name(N)" and returns that path. */
   fail_if_exists?: boolean
+  /** With `content_base64`: if `path` or one of its "name(N)" siblings already
+   *  holds these exact bytes, the server returns that path and writes nothing. */
+  reuse_if_identical?: boolean
+}
+
+export type SavedClassifierFile = {
+  /** The path written (or reused): may differ from the requested one. */
+  path: string
+  size: number
+  /** "bytes" | "copy" | "reused" */
+  mode: string
+  /** Seconds since the epoch; absent from older services. */
+  mtime?: number | null
 }
 
 export async function saveClassifierFileOnServer(
   body: SaveClassifierFileBody,
-): Promise<{ path: string; size: number; mode: string }> {
+): Promise<SavedClassifierFile> {
   return apiFetch(`${AI_SERVICE_API_ENDPOINT}/seg/v1/classifier_file/save`, {
     method: "POST",
     body: JSON.stringify(body),
-  }) as Promise<{ path: string; size: number; mode: string }>
+  }) as Promise<SavedClassifierFile>
 }
 
 /**

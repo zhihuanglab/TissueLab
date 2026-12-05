@@ -23,7 +23,7 @@ _NUM_CLASS = re.compile(rb'num_class[^0-9]{1,12}?([0-9]+)')
 _TAIL_BYTES = 4096
 
 
-def _num_classes(path):
+def head_num_classes(path):
     """XGBoost `num_class` of the .tlcls at `path` (0 for a binary:logistic
     model, K for a K-class head); None when it can't be read (an
     empty placeholder, missing or unreadable file — the tasknode skips those)."""
@@ -64,7 +64,7 @@ def non_binary_ovr_classifiers(payloads):
             for cls, path in (parse_classifier_paths(inp.get("classifier_paths")) or {}).items():
                 if cls.strip().lower() == "negative control" or not isinstance(path, str) or not path.strip():
                     continue
-                n = _num_classes(path)
+                n = head_num_classes(path)
                 if n is not None and n > 2:
                     problems[(cls, path)] = {"class_name": cls, "path": path, "num_classes": n}
     return list(problems.values())
