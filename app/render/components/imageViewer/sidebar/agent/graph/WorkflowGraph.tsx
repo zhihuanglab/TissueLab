@@ -78,6 +78,7 @@ import { augmentPanelsWithPrereqs, resolvePrereqNode } from "@/utils/agent/workf
 import {
   buildTaskDependenciesFromTopo,
   disconnectedModelNodeIds,
+  duplicateModelIds,
   modelNodeIdsOutsideStartEndPath,
   topoSortModelNodesForRun,
 } from "@/utils/agent/workflow/graphTopo"
@@ -399,6 +400,14 @@ const isWorkflowActiveConflictMessage = (message: string) => {
 /** Nodes the registry has no panel for (not registered, or the service is unreachable). */
 const unresolvedNodesError = (labels: string[]) =>
   `Cannot run: no configuration for ${labels.join(", ")}. Check that the node is registered in Model Zoo and the AI service is running.`
+
+/** The run error for models used on more than one node, else null. */
+function duplicateModelsError(nodes: GraphNode[]): string | null {
+  const dupes = duplicateModelIds(nodes, [CODING_GRAPH_MODEL_ID])
+  if (dupes.length === 0) return null
+  const names = dupes.map((id) => registryNodes[id]?.displayName || id).join(", ")
+  return `Each model can be used once per workflow. Remove the extra ${names} node.`
+}
 
 export const WorkflowGraph: React.FC = () => {
   // Runtime-registered nodes (CellposeSAM, custom nodes) come from the live registry.
@@ -1192,6 +1201,8 @@ export const WorkflowGraph: React.FC = () => {
     if (rawModelNodes.length === 0) {
       return { ok: false, error: "Add at least one model node first." }
     }
+    const duplicateError = duplicateModelsError(rawModelNodes)
+    if (duplicateError) return { ok: false, error: duplicateError }
     const outsidePathIds = modelNodeIdsOutsideStartEndPath(
       rawModelNodes,
       activeWf.connections,
@@ -1390,6 +1401,11 @@ export const WorkflowGraph: React.FC = () => {
     const rawModelNodes = activeWf.nodes.filter((n) => n.kind === "model" && n.modelId)
     if (rawModelNodes.length === 0) {
       toast.error("Add at least one model node first.")
+      return
+    }
+    const duplicateError = duplicateModelsError(rawModelNodes)
+    if (duplicateError) {
+      toast.error(duplicateError)
       return
     }
     const outsidePathIds = modelNodeIdsOutsideStartEndPath(
@@ -4886,7 +4902,15 @@ export const WorkflowGraph: React.FC = () => {
           open={importOpen}
           onOpenChange={setImportOpen}
           onImport={(cfg) => {
-            if (cfg?.nodeType) addNode(cfg.nodeType)
+            if (!cfg?.nodeType) return
+            const existing = cfg.nodeType !== CODING_GRAPH_MODEL_ID
+              && activeWf.nodes.some((n) => n.kind === "model" && n.modelId === cfg.nodeType)
+            if (existing) {
+              const name = registryNodes[cfg.nodeType]?.displayName || cfg.nodeType
+              toast.error(`${name} is already in this workflow. Each model can be used once per workflow.`)
+              return
+            }
+            addNode(cfg.nodeType)
           }}
         />
       </div>
