@@ -68,7 +68,7 @@ import { toast } from "sonner";
 import { cellTypeOptions } from "@/constants/workflow.constants";
 import { ClassificationPanelProps } from "@/types/workflow.types";
 import { renameAnnotationClass } from "@/services/data.service";
-import { restrictClassesToAnnotated } from "@/utils/annotations/nucleiClassList";
+import { restrictClassesToAnnotated, withPanelAddedClasses } from "@/utils/annotations/nucleiClassList";
 import {
   applyCytoformerClassificationInput,
   cytoformerOrganError,
@@ -81,6 +81,7 @@ import {
   getContentStringValue,
   hasClassifierLoaded,
   parseOvrClassifierPaths,
+  withoutUnmarkedLoadedSaves,
   removeClassifierPathContent,
   upsertContentStringValue,
 } from "@/utils/agent/workflow/panelContent";
@@ -261,6 +262,9 @@ export const ClassificationPanel: React.FC<ClassificationPanelProps> = ({
   const [showReviewModal, setShowReviewModal] = useState(false);
 
   const [formattedPath, setFormattedPath] = useState(formatPath(currentPath ?? ""));
+  // The slide a reply is for still on screen (formattedPath follows currentPath a render late).
+  const slidePathsRef = useRef({ formattedPath, currentPath });
+  slidePathsRef.current = { formattedPath, currentPath };
 
   const ensureHash = (hex: string | undefined | null): string => {
     if (!hex) return '#000000';
@@ -274,6 +278,10 @@ export const ClassificationPanel: React.FC<ClassificationPanelProps> = ({
   const syncNucleiClassesFromClassificationsIfClassifier = useCallback(async () => {
     if (!formattedPath || !activeInstanceId) return;
     if (!hasClassifierApplied) return;
+    const requested = slidePathsRef.current;
+    const stale = () =>
+      slidePathsRef.current.formattedPath !== requested.formattedPath ||
+      slidePathsRef.current.currentPath !== requested.currentPath;
     try {
       const classResp = await segFetch(activeInstanceId, `${AI_SERVICE_API_ENDPOINT}/seg/v1/classifications?file_path=${encodeURIComponent(formattedPath)}`, { method: 'GET',  returnAxiosFormat: true });
       const classData = (classResp?.data as { data?: unknown })?.data ?? classResp?.data;
@@ -304,7 +312,12 @@ export const ClassificationPanel: React.FC<ClassificationPanelProps> = ({
         };
       });
 
-      dispatch(setNucleiClasses(finalClasses));
+      // The store's list is another slide's once the slide changed.
+      if (stale()) return;
+      // A type added here is in the backend's list only once a mark uses it, so
+      // taking that list as is dropped it on the next refresh, before it was marked.
+      const storeClasses = (store.getState().annotations.nucleiClasses ?? []) as AnnotationClass[];
+      dispatch(setNucleiClasses(withPanelAddedClasses(finalClasses, storeClasses)));
     } catch (e) {
       if (!isSegmentationHandlerNotReadyError(e)) {
         console.warn('[ClassificationPanel] Classifier mode: failed to sync classes from classifications', e);
@@ -1386,12 +1399,18 @@ export const ClassificationPanel: React.FC<ClassificationPanelProps> = ({
     // explicit save map (the One-vs-Rest Save dialog) overrides it; a remembered
     // multiclass destination must not leak into this mode. Classes with nothing
     // attached and nothing marked fall back to zero-shot in the tasknode.
+    // With counted marks, a loaded type this slide does not mark is used as its
+    // file has it: no destination, so it is not retrained on the slide's other cells.
     const isOvr = classifierMode === "one-vs-rest";
     const ovrLoadPaths = isOvr
       ? parseOvrClassifierPaths(panel.content.find((item) => item.key === "classifier_paths")?.value)
       : undefined;
     const ovrSavePaths = isOvr && updateClassifier
-      ? parseOvrClassifierPaths(panel.content.find((item) => item.key === "save_classifier_paths")?.value) ?? ovrLoadPaths
+      ? withoutUnmarkedLoadedSaves(
+          parseOvrClassifierPaths(panel.content.find((item) => item.key === "save_classifier_paths")?.value) ?? ovrLoadPaths,
+          ovrLoadPaths,
+          nucleiClasses,
+        )
       : undefined;
 
     const input: Record<string, unknown> = {
