@@ -523,9 +523,11 @@ async def _run_batch(job: BatchJob) -> None:
 
             if not result.get("success"):
                 err_msg = result.get("error") or "Failed to start workflow."
+                # Only a Stop skips the rest. start_workflow answers 409 for other
+                # refusals too (a node that is not running, a run it could not
+                # cancel): those fail this file with their own message.
                 cancelled_during_start = (
                     job.abort_requested
-                    or result.get("code") == 409
                     or "cancelled during start" in str(err_msg).lower()
                 )
                 if cancelled_during_start:
