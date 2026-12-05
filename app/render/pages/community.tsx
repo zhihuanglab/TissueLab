@@ -27,6 +27,8 @@ import { deleteCommunityWorkflow } from '@/services/communityWorkflows.service'
 import { modelsService } from '@/services/models.service'
 import NodeLogsDialog from '@/components/imageViewer/sidebar/agent/graph/NodeLogsDialog'
 import DownloadArea from '@/components/community/DownloadArea'
+import CommunitySignInNotice from '@/components/community/CommunitySignInNotice'
+import { useHostedSession } from '@/hooks/auth/useHostedSession'
 import WorkflowAnatomy from '@/components/community/WorkflowAnatomy'
 import { getErrorMessage } from '@/utils/common/apiResponse'
 import { toast } from 'sonner'
@@ -131,8 +133,12 @@ function countSerializedModelNodes(wf: SerializedWorkflow): number {
   ).length
 }
 
+const CLASSIFIERS_NEED_SIGN_IN =
+  'Official and community classifiers are shared through the TissueLab community, which needs an account. Task nodes work without one.'
+
 function CommunityWorkflowsPanel() {
   const { userInfo } = useUserInfo()
+  const signedIn = useHostedSession()
   const [workflows, setWorkflows] = useState<CommunityWorkflow[]>([])
   const [loading, setLoading] = useState(true)
   const [selectedWorkflow, setSelectedWorkflow] = useState<CommunityWorkflow | null>(null)
@@ -176,6 +182,7 @@ function CommunityWorkflowsPanel() {
     )
   }, [libraryTick])
 
+  // Signed out this is the bundled presets; signing in adds the shared ones.
   useEffect(() => {
     let cancelled = false
     setLoading(true)
@@ -189,7 +196,7 @@ function CommunityWorkflowsPanel() {
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [signedIn])
 
   useEffect(() => {
     const sync = () => refreshLibrary()
@@ -263,6 +270,9 @@ function CommunityWorkflowsPanel() {
           <div className="mb-3 text-sm font-medium text-muted-foreground">
             Community workflows ({workflows.length})
           </div>
+          {signedIn === false && (
+            <CommunitySignInNotice compact what="Showing the built-in workflows. Sign in to see the ones shared by the community." />
+          )}
           {loading ? (
             <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">
               Loading workflows…
@@ -505,6 +515,10 @@ function CommunityWorkflowsPanel() {
 export default function Community() {
   const router = useRouter()
   const { userInfo } = useUserInfo()
+  // Classifiers and models live on the community service; task nodes are local.
+  const signedIn = useHostedSession()
+  const signedInRef = useRef(signedIn)
+  signedInRef.current = signedIn
   const [activeTab, setActiveTab] = useState<ActiveTab>('home')
   const [selectedTaskNode, setSelectedTaskNode] = useState<TaskNodeData | null>(null)
   const [loading, setLoading] = useState(false)
@@ -695,10 +709,12 @@ export default function Community() {
       console.log('[Community]', msg)
       toast.message(msg)
       await Promise.all([
-        loadFirebaseClassifiers(),
-        loadUserUploadedClassifiers(),
-        fetchRealClassifiers(true),
         fetchNodeClassifierCounts(),
+        ...(signedInRef.current ? [
+          loadFirebaseClassifiers(),
+          loadUserUploadedClassifiers(),
+          fetchRealClassifiers(true),
+        ] : []),
       ])
       toast.success('Refreshed')
     } catch (e) {
@@ -806,10 +822,6 @@ export default function Community() {
         fetchFactories(),
         fetchNodesExtended(),
         fetchNodeClassifierCounts(),
-        fetchRealClassifiers(),
-        loadUserUploadedClassifiers(),
-        loadFirebaseClassifiers(),
-        loadFirebaseModels(),
       ])
       
       // Load user uploaded models from localStorage
@@ -862,24 +874,35 @@ export default function Community() {
     })()
   }, [])
 
+  // The community lists, once there is a session: on mount, or when the user
+  // signs in from the notice.
   useEffect(() => {
-    if (userInfo) {
+    if (!signedIn) return
+    fetchRealClassifiers()
+    loadFirebaseClassifiers()
+    loadFirebaseModels()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [signedIn])
+
+  useEffect(() => {
+    if (signedIn && userInfo) {
       loadUserUploadedClassifiers()
     }
-  }, [userInfo, loadUserUploadedClassifiers])
+  }, [signedIn, userInfo, loadUserUploadedClassifiers])
 
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
       try {
         if (!e || e.key === 'userUploadedClassifiers' || e.key === 'userUploadedModels' || (e.key && e.key.startsWith('preferred_name_'))) {
-          if (!e || e.key === 'userUploadedClassifiers' || (e.key && e.key.startsWith('preferred_name_'))) {
+          // The community lists need a session; the local uploaded models do not.
+          if (signedInRef.current && (!e || e.key === 'userUploadedClassifiers' || (e.key && e.key.startsWith('preferred_name_')))) {
             loadUserUploadedClassifiers()
             fetchRealClassifiers(true)
             loadFirebaseClassifiers()
           }
           if (!e || e.key === 'userUploadedModels') {
             loadUserUploadedModels()
-            loadFirebaseModels()
+            if (signedInRef.current) loadFirebaseModels()
           }
         }
       } catch {}
@@ -888,14 +911,15 @@ export default function Community() {
       try {
         const key = e?.detail?.key
         if (!key || key === 'userUploadedClassifiers' || key === 'userUploadedModels' || (key && key.startsWith('preferred_name_'))) {
-          if (!key || key === 'userUploadedClassifiers' || (key && key.startsWith('preferred_name_'))) {
+          // The community lists need a session; the local uploaded models do not.
+          if (signedInRef.current && (!key || key === 'userUploadedClassifiers' || (key && key.startsWith('preferred_name_')))) {
             loadUserUploadedClassifiers()
             fetchRealClassifiers(true)
             loadFirebaseClassifiers()
           }
           if (!key || key === 'userUploadedModels') {
             loadUserUploadedModels()
-            loadFirebaseModels()
+            if (signedInRef.current) loadFirebaseModels()
           }
         }
       } catch {}
@@ -1380,6 +1404,7 @@ export default function Community() {
       factory: fc.factory,
       model: fc.model || '',
       node: fc.model || '',
+      is_starred: fc.is_starred,
     }))
 
     const merged = [...fb, ...userUploadedClassifiers, ...realClassifiers]
@@ -1647,7 +1672,9 @@ export default function Community() {
 
                 {/* Layer 3: Classifier canvas */}
                 <div className="min-w-0 flex-1">
-                  {(() => {
+                  {signedIn === false ? (
+                    <CommunitySignInNotice what={CLASSIFIERS_NEED_SIGN_IN} />
+                  ) : (() => {
                     const community = homeClassifiersForSelectedModel
                     const official = officialForModel
                     // Auto-pick a non-empty tab so the canvas is never blank when
@@ -1768,6 +1795,7 @@ export default function Community() {
                 onDeleteClassifier={handleDeleteClassifier}
                 userUploadedClassifiers={userUploadedClassifiers}
                 onStatsUpdate={handleStatsUpdate}
+                emptyNotice={signedIn === false ? <CommunitySignInNotice what={CLASSIFIERS_NEED_SIGN_IN} /> : undefined}
               />
             ) : (
               <>

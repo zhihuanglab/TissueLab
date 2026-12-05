@@ -116,6 +116,12 @@ export type FetchRequestInit = RequestInit & {
    * Path-only endpoints simply omit this field — do not invent a skip flag.
    */
   instanceId?: string | null;
+  /**
+   * A hosted request the page makes by itself (public listings). Signed out,
+   * it fails with AUTH_MISSING_ERROR instead of opening the sign-in modal; the
+   * community service answers no request without a token, so none is sent.
+   */
+  noSignInPrompt?: boolean;
 };
 
 /** True when ``instanceId`` is a non-empty viewer session id. */
@@ -155,7 +161,7 @@ function isExpiredTokenResponse(res: Response, body: ParsedBody | null): boolean
 }
 
 export const apiFetch = async (url: string, options: FetchRequestInit) => {
-  const { headers: initHeaders, instanceId, ...rest } = options;
+  const { headers: initHeaders, instanceId, noSignInPrompt, ...rest } = options;
 
   const headers = new Headers(initHeaders as HeadersInit | undefined);
   const deviceId = getOrCreateDeviceId();
@@ -195,7 +201,7 @@ export const apiFetch = async (url: string, options: FetchRequestInit) => {
       }
 
       if (!requiresAuth) break;
-      if (authRetried) throw AUTH_MISSING_ERROR;
+      if (noSignInPrompt || authRetried) throw AUTH_MISSING_ERROR;
 
       notifyMissingAuth();
       await waitForAuthReady();

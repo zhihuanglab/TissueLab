@@ -239,23 +239,25 @@ export default function CreateCustomNodePage() {
     }
   }
 
+  const fetchLogTail = async (modelName: string) => {
+    try {
+      const resp = await apiFetch(`${AI_SERVICE_API_ENDPOINT}/tasks/v1/logs/tail?model_name=${encodeURIComponent(modelName)}&n=200`, {
+        method: 'GET',
+        returnAxiosFormat: true,
+      })
+      // apiFetch has already unwrapped the {code,data} envelope.
+      const tail = payloadFromAxiosAppResponse<{ tail?: string }>(resp)?.tail || ''
+      setLogText(tail)
+    } catch (e) {
+      // ignore transient errors
+    }
+  }
+
   const startLogPolling = (modelName: string) => {
     try {
       setShowLogs(true)
       stopLogPolling()
-      logTimerRef.current = setInterval(async () => {
-        try {
-          const resp = await apiFetch(`${AI_SERVICE_API_ENDPOINT}/tasks/v1/logs/tail?model_name=${encodeURIComponent(modelName)}&n=200`, {
-            method: 'GET',
-            returnAxiosFormat: true,
-          })
-          const data = resp.data
-          const tail = data?.data?.tail || ''
-          setLogText(tail)
-        } catch (e) {
-          // ignore transient errors
-        }
-      }, 1000)
+      logTimerRef.current = setInterval(() => { void fetchLogTail(modelName) }, 1000)
     } catch {}
   }
 
@@ -545,36 +547,6 @@ export default function CreateCustomNodePage() {
                     </div>
                   </div>
                 )}
-              </div>
-            )}
-
-            {/* Step 2: Environment (only for .py services) */}
-            {step === 1 && isPyService && (
-              <div className="space-y-4">
-                <div className="grid grid-cols-4 items-center gap-4">
-                  <Label htmlFor="dependency-path" className="text-right">Dependency Path</Label>
-                  <div className="col-span-3 flex gap-2">
-                    <Input id="dependency-path" value={dependencyPath} onChange={(e) => setDependencyPath(e.target.value)} className="flex-1" placeholder="/abs/path/to/requirements.txt (optional)" />
-                    <Button type="button" size="icon" variant="outline" onClick={async () => {
-                      try {
-                        const result = await (window as any).electron.invoke('open-file-dialog');
-                        if (result?.filePaths?.length) setDependencyPath(result.filePaths[0]);
-                      } catch (error) { console.error('Error selecting file:', error); }
-                    }}>
-                      <Folder className="h-4 w-4" />
-                    </Button>
-                  </div>
-                </div>
-                <div className="grid grid-cols-4 items-center gap-4">
-                  <Label htmlFor="python-version" className="text-right">Python Version</Label>
-                  <Input id="python-version" value="3.11" className="col-span-3" disabled />
-                </div>
-                {!enableRemote && (
-                  <div className="grid grid-cols-4 items-center gap-4">
-                    <Label htmlFor="env-name" className="text-right">Conda Env (optional)</Label>
-                    <Input id="env-name" value={envName} onChange={(e) => setEnvName(e.target.value)} className="col-span-3" placeholder="Leave blank to auto-create env" />
-                  </div>
-                )}
                 {enableRemote && (
                   <>
                     <div className="grid grid-cols-4 items-center gap-4">
@@ -608,6 +580,36 @@ export default function CreateCustomNodePage() {
                       />
                     </div>
                   </>
+                )}
+              </div>
+            )}
+
+            {/* Step 2: Environment (only for .py services) */}
+            {step === 1 && isPyService && (
+              <div className="space-y-4">
+                <div className="grid grid-cols-4 items-center gap-4">
+                  <Label htmlFor="dependency-path" className="text-right">Dependency Path</Label>
+                  <div className="col-span-3 flex gap-2">
+                    <Input id="dependency-path" value={dependencyPath} onChange={(e) => setDependencyPath(e.target.value)} className="flex-1" placeholder="/abs/path/to/requirements.txt (optional)" />
+                    <Button type="button" size="icon" variant="outline" onClick={async () => {
+                      try {
+                        const result = await (window as any).electron.invoke('open-file-dialog');
+                        if (result?.filePaths?.length) setDependencyPath(result.filePaths[0]);
+                      } catch (error) { console.error('Error selecting file:', error); }
+                    }}>
+                      <Folder className="h-4 w-4" />
+                    </Button>
+                  </div>
+                </div>
+                <div className="grid grid-cols-4 items-center gap-4">
+                  <Label htmlFor="python-version" className="text-right">Python Version</Label>
+                  <Input id="python-version" value="3.11" className="col-span-3" disabled />
+                </div>
+                {!enableRemote && (
+                  <div className="grid grid-cols-4 items-center gap-4">
+                    <Label htmlFor="env-name" className="text-right">Conda Env (optional)</Label>
+                    <Input id="env-name" value={envName} onChange={(e) => setEnvName(e.target.value)} className="col-span-3" placeholder="Leave blank to auto-create env" />
+                  </div>
                 )}
               </div>
             )}
@@ -721,7 +723,7 @@ export default function CreateCustomNodePage() {
                   }} disabled={isLoading}>Back</Button>
                 )}
                 {step < 3 && (
-                  <Button type="button" onClick={() => setStep(step === 0 ? (isPyService ? 1 : 2) : step + 1)} disabled={isLoading || (step === 0 && (!nodeName || !servicePath || !!nameValidationError)) || (step === 2 && !factory)}>Next</Button>
+                  <Button type="button" onClick={() => setStep(step === 0 ? (isPyService ? 1 : 2) : step + 1)} disabled={isLoading || (step === 0 && (!nodeName || !!nameValidationError || (enableRemote ? (!remoteHost || !port) : !servicePath))) || (step === 2 && !factory)}>Next</Button>
                 )}
                 {step === 3 && (
                   <Button type="button" onClick={handleCreate} disabled={!nodeName || !factory || !!nameValidationError || isLoading || (!enableRemote && !servicePath) || (enableRemote && (!remoteHost || !port))}>{isLoading ? 'Creating...' : 'Create Node'}</Button>

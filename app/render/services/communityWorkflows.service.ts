@@ -40,7 +40,7 @@ export async function getPublicCommunityWorkflows(params?: {
   const qs = queryParams.toString()
   const url = `${COMMUNITY_API_ENDPOINT}/community/v1/workflows/public${qs ? `?${qs}` : ""}`
 
-  const response = (await apiFetch(url, { method: "GET" })) as CommunityWorkflowsListResponse
+  const response = (await apiFetch(url, { method: "GET", noSignInPrompt: true })) as CommunityWorkflowsListResponse
   if (!response?.success || !Array.isArray(response.workflows)) return []
   return parseCommunityWorkflowsList(response.workflows)
 }

@@ -14,6 +14,8 @@ interface FactoryClassifierDetailProps {
   onDeleteClassifier?: (classifierId: string) => void
   userUploadedClassifiers: ClassifierData[]
   onStatsUpdate?: (classifierId: string, stats: { downloads?: number; stars?: number }) => void
+  /** Replaces the empty state when there are no classifiers to show (signed out). */
+  emptyNotice?: React.ReactNode
 }
 
 const MODALITY_TAGS = ['Pathology', 'Radiology', 'Spatial Transcriptomics']
@@ -27,7 +29,8 @@ export default function FactoryClassifierDetail({
   categoryDisplayNames,
   onDeleteClassifier,
   userUploadedClassifiers,
-  onStatsUpdate
+  onStatsUpdate,
+  emptyNotice,
 }: FactoryClassifierDetailProps) {
   // Search and filter states
   const [searchQuery, setSearchQuery] = useState('')
@@ -65,7 +68,7 @@ export default function FactoryClassifierDetail({
       const query = searchQuery.toLowerCase()
       const matchesSearch =
         classifier.title.toLowerCase().includes(query) ||
-        classifier.description.toLowerCase().includes(query) ||
+        (classifier.description || "").toLowerCase().includes(query) ||
         (classifier.author?.name || '').toLowerCase().includes(query)
       if (!matchesSearch) return false
     }
@@ -248,7 +251,9 @@ export default function FactoryClassifierDetail({
               onStatsUpdate={onStatsUpdate}
               onTagClick={handleTagClick}
             />
-          )) : (
+          )) : baseNodeClassifiers.length === 0 && emptyNotice ? (
+            <div className="col-span-full">{emptyNotice}</div>
+          ) : (
             <div className="col-span-full py-12 text-center">
               <Database className="mx-auto mb-4 h-16 w-16 text-muted-foreground/60" />
               <h3 className="mb-2 text-xl font-semibold text-foreground">
