@@ -211,6 +211,8 @@ export type RegistryNodeMeta = {
     placeholder?: string
     readOnly?: boolean
   }>
+  /** Set by the service once the node is installed (env, service path, port). */
+  runtime?: unknown
 }
 
 type RegistrySnapshot = {
@@ -320,6 +322,19 @@ function overlayNode(live: RegistryNodeMeta, bundled: RegistryNodeMeta | undefin
   return { ...bundled, ...live, panel }
 }
 
+/** Nodes the service listed in its last snapshot (the bundled snapshot also
+ *  holds nodes this edition does not ship, e.g. CellCast in the open edition). */
+const liveNodeIds = new Set<string>()
+
+/** Whether the service's registry has been loaded (else only the bundled one is known). */
+export const isRegistryLive = () => registryVersion > 0
+
+/** Whether the service lists `id` (installed or not). */
+export const liveRegistryHas = (id: string) => liveNodeIds.has(id)
+
+/** Whether the service lists `id` as installed (it carries a runtime). */
+export const isNodeInstalled = (id: string) => liveNodeIds.has(id) && !!registryNodes[id]?.runtime
+
 /** Apply the service's registry (list_nodes_extended payload). Nodes and
  *  categories it lists win; the bundled snapshot keeps the ones it does not list.
  *  A payload without nodes (error envelope, offline stub) is ignored. */
@@ -331,6 +346,8 @@ export function applyRegistrySnapshot(snapshot: RegistrySnapshot | null | undefi
     if (meta && typeof meta === "object") merged[id] = overlayNode(meta, bundledNodes[id])
   }
   replaceContents(registryNodes, merged)
+  liveNodeIds.clear()
+  for (const id of Object.keys(nodes)) liveNodeIds.add(id)
   const categories = snapshot.category_map && typeof snapshot.category_map === "object" ? snapshot.category_map : {}
   replaceContents(registryCategoryMap, { ...bundledCategoryMap, ...categories })
   const names =

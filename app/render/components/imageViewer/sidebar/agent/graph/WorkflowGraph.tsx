@@ -74,7 +74,7 @@ import {
   buildStartWorkflowPayload,
   type BuildWorkflowPayloadContext,
 } from "@/utils/agent/workflow/buildStartPayload"
-import { augmentPanelsWithPrereqs } from "@/utils/agent/workflow/prereqPanels"
+import { augmentPanelsWithPrereqs, resolvePrereqNode } from "@/utils/agent/workflow/prereqPanels"
 import {
   buildTaskDependenciesFromTopo,
   disconnectedModelNodeIds,
@@ -1911,10 +1911,12 @@ export const WorkflowGraph: React.FC = () => {
             }
           } else {
             // No NucleiSeg predecessor on canvas. Pipeline-tab "Run all" prepends a
-            // synthetic cell-seg step (CellCast for NuClass, Cytoformer for
-            // CytoformerClassification), so fall back to that node's SSE.
-            const synthSegModelId =
+            // synthetic cell-seg step (CellCast for NuClass, or the installed
+            // node standing in for it; Cytoformer for CytoformerClassification),
+            // so fall back to that node's SSE.
+            const synthSegModelId = resolvePrereqNode(
               CHILD_TO_PARENT[node.modelId ?? ""]?.parentType ?? "CellCast"
+            )
             const segKeys = runtimeKeyCandidates(synthSegModelId)
             const segRunning =
               firstNumericRuntimeValue(segKeys.map((k) => statusMap?.[k])) === 1

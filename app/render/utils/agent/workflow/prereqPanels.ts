@@ -1,6 +1,7 @@
 import { CHILD_TO_PARENT, panelMap } from "@/constants/workflow.constants"
 import type { WorkflowPanel } from "@/store/slices/chat/workflowSlice"
 import { getZarrStructure, type ZarrObject, type ZarrStructure } from "@/services/data.service"
+import { isNodeInstalled, isRegistryLive, liveRegistryHas } from "@/utils/agent/graph/constants"
 
 type PrereqNode = { modelId?: string }
 
@@ -121,6 +122,29 @@ export function hasPatchEmbeddingsFor(structure: ZarrStructure | undefined, embe
 /** StarDist / CellCast / InstanSeg all write the 768-d NuClass-space embeddings. */
 const NUCLASS_SPACE_SEG_NODES = new Set(["CellCast", "StarDist", "InstanSegNode"])
 
+/** Whether the graph already has a node writing what `pType` would: StarDist
+ *  before NuClass does CellCast's job, so CellCast is not added (and need not
+ *  be installed). */
+function graphCoversPrereq(pType: string, presentTypes: Set<string>): boolean {
+  if (presentTypes.has(pType)) return true
+  if (!NUCLASS_SPACE_SEG_NODES.has(pType)) return false
+  return Array.from(NUCLASS_SPACE_SEG_NODES).some((t) => presentTypes.has(t))
+}
+
+/**
+ * The node to run for a synthesized `pType` step. NuClass's prerequisite is
+ * CellCast, which not every edition ships (the open one has none); any
+ * NuClass-space segmentation node writes the same embeddings, so when the
+ * service says CellCast is not installed, take one that is (StarDist first).
+ * With none installed, name one the service lists, so the run fails on a node
+ * the user can install. Before the service's registry is loaded: `pType`.
+ */
+export function resolvePrereqNode(pType: string): string {
+  if (!NUCLASS_SPACE_SEG_NODES.has(pType) || !isRegistryLive() || isNodeInstalled(pType)) return pType
+  const preferred = [pType, "StarDist", "CellCast", "InstanSegNode"]
+  return preferred.find(isNodeInstalled) ?? preferred.find(liveRegistryHas) ?? pType
+}
+
 function synthesizeDefaultPanelByKey(panelKey: string): WorkflowPanel | null {
   const cfg = panelMap[panelKey]
   if (!cfg) return null
@@ -222,20 +246,21 @@ export async function augmentPanelsWithPrereqs(
       if (!parent || walked.has(parent.parentType)) break
       walked.add(parent.parentType)
       const pType = parent.parentType
-      if (presentTypes.has(pType)) break
+      if (graphCoversPrereq(pType, presentTypes)) break
       const outGroup = PREREQ_OUTPUT_GROUP[pType]
       const outExists = !!(outGroup && outputGroupHasData(outGroup, pType))
       if (!outExists) {
-        if (!synthByType.has(pType)) {
+        const runType = resolvePrereqNode(pType)
+        if (!synthByType.has(runType)) {
           const synth = synthesizeDefaultPanelByKey(parent.parentPanelKey)
           if (synth) {
-            synth.type = pType
-            synthByType.set(pType, synth)
+            synth.type = runType
+            synthByType.set(runType, synth)
           }
         }
-        if (synthByType.has(pType)) {
-          addPrereqDep(lastRunning, pType)
-          lastRunning = pType
+        if (synthByType.has(runType)) {
+          addPrereqDep(lastRunning, runType)
+          lastRunning = runType
         }
       }
       cur = pType
