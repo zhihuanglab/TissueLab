@@ -431,12 +431,14 @@ cp -R app/service/dist/TissueLab_AI app/electron/assets/TissueLab_AI
 # PowerShell: Remove-Item -Recurse -Force app\electron\assets\TissueLab_AI -ErrorAction Ignore
 #             Copy-Item -Recurse app\service\dist\TissueLab_AI app\electron\assets\TissueLab_AI
 cd app
+# The renderer needs app/render/.env.local (step 2.2 copies it from .env.example).
+# Its values are compiled into the installer here; adding one after install has no effect.
 npm run build      # renderer → render/.next/standalone
 npm run dist:win   # dist/TissueLab-Setup-<version>.exe + dist/win-unpacked/
 npm run dist:mac   # DMG
 ```
 
-An installed app reads `.env.local` from `%APPDATA%\TissueLab\` (Windows) or `~/Library/Application Support/TissueLab/` (macOS), in addition to **Preferences → AI Models**.
+An installed app reads the service's `.env.local` from `%APPDATA%\TissueLab\` (Windows) or `~/Library/Application Support/TissueLab/` (macOS), in addition to **Preferences → AI Models**.
 
 ---
 
