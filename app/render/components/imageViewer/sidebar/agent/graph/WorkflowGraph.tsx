@@ -1281,12 +1281,14 @@ export const WorkflowGraph: React.FC = () => {
         const batchItems: Array<{ path: string; zarr_path: string; payload: Record<string, unknown> }> = []
         for (const file of files) {
           const currentZarrPath = toWorkflowZarrPath(file.path)
-          let structure: ZarrStructure
+          // A slide never opened or run has no store yet. Like a single run, it
+          // still goes to the server, which creates the store; a file that
+          // cannot be read fails there and is recorded as failed, not dropped.
+          let structure: ZarrStructure | undefined
           try {
             structure = await getZarrStructure(currentZarrPath, "/", true, 2)
           } catch {
-            // Omit unreadable / missing zarr from the runnable set
-            continue
+            structure = undefined
           }
           const ctx: BuildWorkflowPayloadContext = {
             currentPath: file.path,
@@ -1311,12 +1313,6 @@ export const WorkflowGraph: React.FC = () => {
             payload.task_dependencies = fileTaskDeps
           }
           batchItems.push({ path: file.path, zarr_path: currentZarrPath, payload })
-        }
-
-        if (batchItems.length === 0) {
-          setIsBatchPreparing(false)
-          toast.info("No runnable files (missing zarr).")
-          return
         }
 
         dispatch(resetWorkflowStatus())

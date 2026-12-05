@@ -354,6 +354,25 @@ def _get_workflow_executions() -> Dict[str, Any]:
     return workflow_executions
 
 
+def _execution_failure(execution_id: Optional[str]) -> Optional[str]:
+    """Why an execution failed, as its first failed node reported it.
+
+    Each failed task keeps the node's own message; nodes after it are only
+    cancelled ("Dependency task failed"), so the earliest failed task is the
+    cause. None when the execution is gone or no task recorded a reason.
+    """
+    execution = _get_workflow_executions().get(execution_id) if execution_id else None
+    tasks = getattr(execution, "tasks", None) or {}
+    failed = [
+        t for t in tasks.values()
+        if getattr(t, "status", None) == "failed" and str(getattr(t, "error", "") or "").strip()
+    ]
+    if not failed:
+        return None
+    first = min(failed, key=lambda t: getattr(t, "completed_at", None) or float("inf"))
+    return f"{first.node_name}: {str(first.error).strip()}"
+
+
 async def _wait_execution_terminal(execution_id: str, job: BatchJob) -> str:
     """Wait until the execution leaves queued/running/cancelling. Returns terminal status.
 
@@ -509,7 +528,8 @@ async def _run_batch(job: BatchJob) -> None:
                 job,
                 item,
                 phase="runtime",
-                message=f"Workflow ended with status '{terminal}'.",
+                message=_execution_failure(execution_id)
+                or f"Workflow ended with status '{terminal}'.",
             ):
                 break
 

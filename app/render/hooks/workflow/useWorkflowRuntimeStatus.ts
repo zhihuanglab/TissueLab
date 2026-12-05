@@ -33,6 +33,10 @@ import {
 import { getAuthToken } from "@/utils/common/authToken";
 import { apiFetch } from "@/utils/common/apiFetch";
 import eventBus from "@/utils/common/eventBus";
+import {
+  getWorkflowBatchRuntimeSnapshot,
+  isBatchHoldingViewerReload,
+} from "@/services/workflowBatchRuntime.service";
 import { toast } from "sonner";
 import { useDispatch, useSelector } from "react-redux";
 
@@ -49,6 +53,16 @@ function announceDirectSuccess(result: WorkflowCompletionResult, direct: boolean
   if (!direct || !result.success) return;
   const { title, description } = workflowFinishedNotice(store.getState);
   toast.success(title, description ? { description } : undefined);
+}
+
+/**
+ * A batch runs its files on the server, one start_workflow each, so nothing
+ * in this window waits on them: the batch reports its own outcome. The batch
+ * can be marked finished before its last file's completion lands here, so a
+ * run is remembered as a batch run once seen during one.
+ */
+function batchRunActive(): boolean {
+  return isBatchHoldingViewerReload() || getWorkflowBatchRuntimeSnapshot().isRunning;
 }
 
 /** Double-Stop / already-settled backend message → unlock optimistic Cancelling. */
@@ -79,6 +93,8 @@ export const useWorkflowRuntimeStatus = () => {
   const isRunning = useSelector((state: RootState) => state.workflow.isRunning);
   const eventSourceRef = useRef<EventSource | null>(null);
   const completionWaitersRef = useRef(createWorkflowCompletionWaiterRegistry());
+  // Set while a run is seen during a batch; cleared when this window starts a run.
+  const runInBatchRef = useRef(false);
   const sseRetryCountRef = useRef(0);
   const sseReconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** Bumps on every open/close so a stale onerror cannot schedule a reconnect after a newer stream. */
@@ -101,6 +117,7 @@ export const useWorkflowRuntimeStatus = () => {
   const applyWorkflowSnapshot = useCallback(
     (snapshot: any) => {
       if (!snapshot) return;
+      if (batchRunActive()) runInBatchRef.current = true;
       if (snapshot.execution_id) {
         dispatch(setRunningExecutionId(snapshot.execution_id));
         dispatch(updateExecutionToWorkflowIdMap({ executionId: snapshot.execution_id, workflowId: null }));
@@ -200,6 +217,7 @@ export const useWorkflowRuntimeStatus = () => {
         const payload = JSON.parse(event.data || "{}");
         // Backend keepalive — ignore; keeps proxies from idle-killing the stream.
         if (payload.heartbeat === true) return;
+        if (batchRunActive()) runInBatchRef.current = true;
         if (payload.node_status) {
           dispatch(setNodeStatus(payload.node_status));
           const wfStatus = payload.node_status._workflow_status;
@@ -241,18 +259,16 @@ export const useWorkflowRuntimeStatus = () => {
             nodeStatus,
             errorText: typeof errorText === "string" ? errorText : undefined,
           });
-          // Surface runtime failures for direct (non-batch) runs. Batch and other
-          // callers register a completion waiter via waitForWorkflowCompleteSignal and
-          // report their own aggregated feedback, so we only toast when nobody is waiting.
-          if (
-            result.finalStatus === WorkflowStatus.Error &&
-            !result.success &&
-            completionWaitersRef.current.pendingCount() === 0
-          ) {
+          // Surface runtime outcomes for direct runs only. Callers waiting via
+          // waitForWorkflowCompleteSignal, and server-side batches, report their
+          // own aggregated feedback.
+          const direct =
+            completionWaitersRef.current.pendingCount() === 0 &&
+            !(runInBatchRef.current || batchRunActive());
+          if (result.finalStatus === WorkflowStatus.Error && !result.success && direct) {
             toast.error(result.errorMessage || "Workflow failed.");
           }
           closeStatusStream();
-          const direct = completionWaitersRef.current.pendingCount() === 0;
           void (async () => {
             const didRun = await runWorkflowCompletionShared(dispatch, store.getState, {
               success: result.success,
@@ -293,7 +309,9 @@ export const useWorkflowRuntimeStatus = () => {
           finalStatus: failedNodes.length === 0 ? WorkflowStatus.Completed : WorkflowStatus.Error,
           nodeStatus: snap,
         });
-        const direct = completionWaitersRef.current.pendingCount() === 0;
+        const direct =
+          completionWaitersRef.current.pendingCount() === 0 &&
+          !(runInBatchRef.current || batchRunActive());
         if (!result.success && direct) {
           toast.error(result.errorMessage || "Workflow failed.");
         }
@@ -435,6 +453,7 @@ export const useWorkflowRuntimeStatus = () => {
           return resp;
         }
         const executionId = resp?.data?.data?.execution_id || resp?.data?.execution_id;
+        runInBatchRef.current = false;
         dispatch(setIsRunning(true));
         dispatch(setWorkflowStatus(WorkflowStatus.Queued));
         if (executionId) {
@@ -584,7 +603,9 @@ export const useWorkflowRuntimeStatus = () => {
       finalStatus: finalStatus ?? (inferredOk ? WorkflowStatus.Completed : WorkflowStatus.Error),
       nodeStatus: snap,
     });
-    const direct = completionWaitersRef.current.pendingCount() === 0;
+    const direct =
+      completionWaitersRef.current.pendingCount() === 0 &&
+      !(runInBatchRef.current || batchRunActive());
     if (result.finalStatus === WorkflowStatus.Error && !result.success && direct) {
       toast.error(result.errorMessage || "Workflow failed.");
     }
