@@ -63,15 +63,15 @@ def update_profile(body: UpdateProfileRequest, auth_user: AuthUser = Depends(get
     return {"success": True, "message": "Profile updated successfully"}
 
 
-def _assert_own(user_id: str, auth_user: AuthUser) -> None:
-    if user_id != auth_user.uid:
-        raise AppErrors.USER_FORBIDDEN()
+# The renderer names the avatar by its account id: the local id, or the uid of
+# the community account it is signed in to. Both are the one local user here,
+# so the path id is not compared with the principal (that refused every
+# signed-in upload) and the avatar is always the local user's.
 
 
 @users_router.get("/{user_id}/avatar")
 def get_avatar(user_id: str, auth_user: AuthUser = Depends(get_auth_user)):
-    _assert_own(user_id, auth_user)
-    path = users_service.avatar_path(user_id)
+    path = users_service.avatar_path(auth_user.uid)
     if not path:
         raise AppErrors.RESOURCE_NOT_FOUND("No avatar set")
     return FileResponse(path, headers={"Cache-Control": "no-cache"})
@@ -84,21 +84,19 @@ async def upload_avatar(
     file: UploadFile = File(...),
     auth_user: AuthUser = Depends(get_auth_user),
 ):
-    _assert_own(user_id, auth_user)
     content = await file.read()
     if not content:
         raise AppErrors.INPUT_FILE_NOT_FOUND()
     if len(content) > _MAX_AVATAR_BYTES:
         raise AppErrors.PARAMS_ERROR("Avatar must be 5 MB or smaller")
     try:
-        users_service.save_avatar(user_id, file.filename or "", content)
+        users_service.save_avatar(auth_user.uid, file.filename or "", content)
     except ValueError as e:
         raise AppErrors.PARAMS_ERROR(str(e))
-    return JSONResponse(content={"success": True, "avatar_url": _avatar_url(request, user_id)})
+    return JSONResponse(content={"success": True, "avatar_url": _avatar_url(request, auth_user.uid)})
 
 
 @users_router.delete("/{user_id}/avatar")
 def delete_avatar(user_id: str, auth_user: AuthUser = Depends(get_auth_user)):
-    _assert_own(user_id, auth_user)
-    removed = users_service.delete_avatar(user_id)
+    removed = users_service.delete_avatar(auth_user.uid)
     return {"success": True, "removed": removed}

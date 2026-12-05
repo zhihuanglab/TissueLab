@@ -86,8 +86,11 @@ const MaskOverlay: React.FC<MaskOverlayProps> = ({
     try {
       onLoadingChange?.(true);
       
-      // Get viewport bounds in image coordinates
-      const viewportBounds = viewer.viewport.getBounds();
+      // Get viewport bounds in image coordinates. A rotated viewport's bounds
+      // are a rotated rect whose "top-left" and "bottom-right" are opposite
+      // corners, not the extremes (at 45° x2 < x1 and the box is empty), so
+      // ask for the axis-aligned box around it.
+      const viewportBounds = viewer.viewport.getBounds().getBoundingBox();
       const topLeft = tiledImageInstance.viewportToImageCoordinates(viewportBounds.getTopLeft());
       const bottomRight = tiledImageInstance.viewportToImageCoordinates(viewportBounds.getBottomRight());
       
