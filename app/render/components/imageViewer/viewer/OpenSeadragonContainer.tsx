@@ -1357,6 +1357,11 @@ const OpenSeadragonContainer: React.FC<{ instanceId?: string }> = ({
           "[Classification] Transient classifications fetch failure; keeping existing overlay state:",
           err,
         );
+        // Patch classes are a separate read. A slide with tissue / patch results
+        // but no cell classification lands here too (the service answers HTTP
+        // 200 with code 404 in the body), and without this its patch class
+        // colours never load, so the Tissue Overlay draws nothing.
+        await refreshPatchClassificationData();
         return false;
       }
 

@@ -12,12 +12,25 @@ import { useUserInfo } from '@/contexts/UserInfoProvider'
 import { setCustomTitle as setCustomTitleAction, setOrganization as setOrganizationAction, setPreferredName as setPreferredNameAction, setUserAvatarUrl } from '@/store/slices/userSlice'
 import { apiFetch } from '@/utils/common/apiFetch'
 import { getFirestoreDb } from '@/config/firebaseFirestore'
-import { doc, setDoc } from 'firebase/firestore'
+import { doc, getDoc, setDoc } from 'firebase/firestore'
 import { getDownloadURL, getStorage, ref } from 'firebase/storage'
 import { Copy } from 'lucide-react'
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { useDispatch } from 'react-redux'
 import { toast } from 'sonner'
+
+/**
+ * The local service keeps the avatar on this machine and answers with a
+ * 127.0.0.1 URL. The shared profile must not get it: everyone else would load
+ * a broken image.
+ */
+const isLocalUrl = (url: string) => {
+  try {
+    return ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(url).hostname)
+  } catch {
+    return false
+  }
+}
 
 interface AccountSettingsModalProps {
   isOpen: boolean
@@ -61,6 +74,10 @@ const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
   const [isCropperOpen, setIsCropperOpen] = useState(false)
   const [originalImage, setOriginalImage] = useState<string>('')
   const [originalFileName, setOriginalFileName] = useState<string>('')
+  // The values the form opened with. Save sends only the fields that differ,
+  // so a field this device never learned (localStorage empty, profile not
+  // read) is left alone instead of being overwritten with ''.
+  const loadedRef = useRef({ preferredName: '', customTitle: '', organization: '' })
 
   // Reset states when modal opens - NO component recreation
   useEffect(() => {
@@ -97,19 +114,50 @@ const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
         setPreferredName(name)
         setOrganization(org)
         setAvatarPreview(avatar)
-        
-        
+        loadedRef.current = { preferredName: name, customTitle: title, organization: org }
       } catch (error) {
         console.error('Error loading preferences:', error)
       }
     }
-    
+
+    // localStorage only holds what this device has seen. A signed-in account's
+    // profile lives in Firestore; read it so the form shows the real values.
+    // A field the user already typed into keeps what they typed.
+    let cancelled = false
+    const loadSharedProfile = async () => {
+      if (userInfo.is_anonymous) return
+      try {
+        const snap = await getDoc(doc(getFirestoreDb(), 'users', userInfo.user_id))
+        const data = snap.data()
+        if (cancelled || !data) return
+        const pick = (v: unknown) => (typeof v === 'string' ? v : '')
+        const shared = {
+          preferredName: pick(data.preferred_name),
+          customTitle: pick(data.custom_title),
+          organization: pick(data.organization),
+        }
+        const before = loadedRef.current
+        setPreferredName((cur) => (cur === before.preferredName ? shared.preferredName : cur))
+        setCustomTitle((cur) => (cur === before.customTitle ? shared.customTitle : cur))
+        setOrganization((cur) => (cur === before.organization ? shared.organization : cur))
+        loadedRef.current = shared
+      } catch (error) {
+        console.warn('Failed to read shared profile:', error)
+      }
+    }
+
     // Make it non-blocking but with a fallback
-    const timeoutId = setTimeout(loadPreferences, 0)
-    
+    const timeoutId = setTimeout(() => {
+      loadPreferences()
+      void loadSharedProfile()
+    }, 0)
+
     // Cleanup timeout on unmount
-    return () => clearTimeout(timeoutId)
-  }, [isOpen, userInfo?.user_id])
+    return () => {
+      cancelled = true
+      clearTimeout(timeoutId)
+    }
+  }, [isOpen, userInfo?.user_id, userInfo?.is_anonymous])
 
 
   // Use useLayoutEffect to ensure input readiness after state changes - reduce dependencies to prevent excessive re-runs
@@ -222,6 +270,12 @@ const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
   const saveUserPreferences = async () => {
     if (typeof window !== 'undefined' && userInfo?.user_id) {
       setIsLoading(true)
+      // Only what the user changed; see loadedRef.
+      const loaded = loadedRef.current
+      const changed: { preferred_name?: string, custom_title?: string, organization?: string } = {}
+      if (preferredName !== loaded.preferredName) changed.preferred_name = preferredName
+      if (customTitle !== loaded.customTitle) changed.custom_title = customTitle
+      if (organization !== loaded.organization) changed.organization = organization
       try {
         // Step 1: Save to localStorage for immediate UI response
         localStorage.setItem(`custom_title_${userInfo.user_id}`, customTitle)
@@ -259,7 +313,9 @@ const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
                 try {
                   const db = getFirestoreDb()
                   const profileRef = doc(db, 'users', userInfo.user_id)
-                  await setDoc(profileRef, { avatar_url: newUrl, avatarUpdatedAt: ts }, { merge: true })
+                  if (!isLocalUrl(newUrl)) {
+                    await setDoc(profileRef, { avatar_url: newUrl, avatarUpdatedAt: ts }, { merge: true })
+                  }
                 } catch (e) {
                   console.warn('Failed to write avatar to Firestore:', e)
                 }
@@ -313,7 +369,9 @@ const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
                 try {
                   const db = getFirestoreDb()
                   const profileRef = doc(db, 'users', userInfo.user_id)
-                  await setDoc(profileRef, { avatar_url: newUrl, avatarUpdatedAt: ts }, { merge: true })
+                  if (!isLocalUrl(newUrl)) {
+                    await setDoc(profileRef, { avatar_url: newUrl, avatarUpdatedAt: ts }, { merge: true })
+                  }
                 } catch (e) {
                   console.warn('Failed to write avatar to Firestore:', e)
                 }
@@ -339,9 +397,7 @@ const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
               'Content-Type': 'application/json',
             },
             body: JSON.stringify({
-              preferred_name: preferredName || "",
-              custom_title: customTitle || "",
-              organization: organization || "",
+              ...changed,
               // Uploaded URL, else the unchanged current one; leave it out when
               // only a data: preview is left (upload failed) so nothing is wiped.
               ...((uploadedAvatarUrl || (avatarPreview && !avatarPreview.startsWith('data:')))
@@ -369,16 +425,11 @@ const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
         try {
           const db = getFirestoreDb()
           const profileRef = doc(db, 'users', userInfo.user_id)
-          const updateData: any = {}
-          
-          // Only update non-avatar fields here (avatar is handled separately above)
-          updateData.preferred_name = preferredName || ""
-          updateData.custom_title = customTitle || ""
-          updateData.organization = organization || ""
-          updateData.profileUpdatedAt = Date.now()
-
-          await setDoc(profileRef, updateData, { merge: true })
-          console.log('Profile data synced to Firestore successfully')
+          // Only non-avatar fields here (avatar is handled separately above)
+          if (Object.keys(changed).length > 0) {
+            await setDoc(profileRef, { ...changed, profileUpdatedAt: Date.now() }, { merge: true })
+            console.log('Profile data synced to Firestore successfully')
+          }
         } catch (firestoreError) {
           console.warn('Failed to sync profile to Firestore:', firestoreError)
           // Don't break the flow if Firestore sync fails
@@ -391,6 +442,7 @@ const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
         dispatch(setPreferredNameAction(preferredName || null))
         dispatch(setCustomTitleAction(customTitle || null))
         dispatch(setOrganizationAction(organization || null))
+        loadedRef.current = { preferredName, customTitle, organization }
         onTitleUpdate?.(customTitle)
         onPreferencesUpdate?.({
           customTitle,
