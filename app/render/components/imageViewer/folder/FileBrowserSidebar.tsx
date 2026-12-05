@@ -40,8 +40,10 @@ import type { FileTreeNode } from '@/types/fileManager.types';
 
 const truncateFileName = (fileName: string, maxLength: number = 25) => {
   if (fileName.length <= maxLength) return fileName;
-  const extension = fileName.split('.').pop() || '';
-  const nameWithoutExt = fileName.slice(0, fileName.length - extension.length - 1);
+  // No dot (a folder name) means no extension, not "the whole name is the extension".
+  const dot = fileName.lastIndexOf('.');
+  const extension = dot > 0 ? fileName.slice(dot + 1) : '';
+  const nameWithoutExt = dot > 0 ? fileName.slice(0, dot) : fileName;
   if (nameWithoutExt.length <= maxLength - 5) return fileName;
   const endChars = 3;
   const truncatedLength = maxLength - extension.length - endChars - 6;
@@ -110,6 +112,8 @@ const normalizeChildPath = (basePath: string, item: FileItem): FileItem => {
   };
 };
 
+
+const LAST_LOCAL_SLIDE_KEY = 'tissuelab_viewer_local_slide';
 
 const FileBrowserSidebar: React.FC = () => {
   const dispatch = useDispatch();
@@ -351,7 +355,7 @@ const FileBrowserSidebar: React.FC = () => {
     }
   };
 
-  const handleWsiUpload = useCallback(async (absolutePath: string) => {
+  const handleWsiUpload = useCallback(async (absolutePath: string, opts?: { quiet?: boolean }) => {
     if (isFileLoading) return;
 
     setIsFileLoading(true);
@@ -394,14 +398,43 @@ const FileBrowserSidebar: React.FC = () => {
       // pages/imageViewer fires, and fileManagerSlice.error has no reader — so
       // a denial showed a spinner, then an empty uploader, and no explanation.
       dispatch(setWsiOpening(false));
-      const message = getErrorMessage(err, "Failed to load WSI file.");
-      toast.error(message);
-      dispatch(setError(message));
+      // Reopening the last slide on its own (it may have been moved or deleted
+      // since) is not something the user asked for: fail without a word.
+      if (!opts?.quiet) {
+        const message = getErrorMessage(err, "Failed to load WSI file.");
+        toast.error(message);
+        dispatch(setError(message));
+      }
     } finally {
       setIsFileLoading(false);
       setLoadingFile(null);
     }
   }, [isFileLoading, dispatch, setInstanceId, isWebMode, fetchFiles, selectedFolder]);
+
+  // A reload (Cmd+R / F5) or a restart starts the store empty, which used to
+  // drop the open slide and leave "No image open". The desktop slide's path is
+  // kept across restarts and reopened when the viewer opens with no slide.
+  const activeFileInfo = useSelector((state: RootState) => {
+    const id = state.wsi.activeInstanceId;
+    return id ? state.wsi.instances[id]?.fileInfo : undefined;
+  });
+  useEffect(() => {
+    if (activeFileInfo?.source === 'local' && activeFileInfo.filePath) {
+      window.localStorage.setItem(LAST_LOCAL_SLIDE_KEY, activeFileInfo.filePath);
+    }
+  }, [activeFileInfo?.source, activeFileInfo?.filePath]);
+  const restoreTriedRef = useRef(false);
+  useEffect(() => {
+    if (restoreTriedRef.current || isWebMode || !electron) return;
+    restoreTriedRef.current = true;
+    if (currentPath) return;
+    const saved = window.localStorage.getItem(LAST_LOCAL_SLIDE_KEY);
+    if (!saved) return;
+    // Forget it first: a slide that no longer opens must not retry on every
+    // start. It is written back once it is open again.
+    window.localStorage.removeItem(LAST_LOCAL_SLIDE_KEY);
+    void handleWsiUpload(saved, { quiet: true });
+  }, [electron, isWebMode, currentPath, handleWsiUpload]);
 
   const handleItemClick = useCallback((item: FileItem) => {
     if (clickTimeoutRef.current) {
@@ -704,7 +737,9 @@ const FileBrowserSidebar: React.FC = () => {
   const folderTitle = (p: string): string => {
     const rel = (p || '').replace(/^users\/[^/]+\/?/, '');
     if (!rel) return 'Home';
-    return truncateFileName(rel.split('/').pop() || rel, 20);
+    // Local paths on Windows use backslashes (C:\Users\...\slides).
+    const name = rel.split(/[\\/]/).filter(Boolean).pop() || rel;
+    return truncateFileName(name, 20);
   };
 
   return (

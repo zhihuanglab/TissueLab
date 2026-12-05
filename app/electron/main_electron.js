@@ -7,6 +7,7 @@ const http = require('http');
 const net = require('net');
 const { setupProtocolHandlers, registerProtocolClient } = require('./ipc/protocol-helpers');
 const { performGoogleOAuth, cancelGoogleOAuth, refreshGoogleToken } = require('./ipc/oauth-helpers');
+const { renameLocalItem } = require('./ipc/local-files');
 // const ProjectBehaviorRecording = require('./services/recording/projectBehaviorRecording');
 
 let mainWindow;
@@ -606,10 +607,7 @@ ipcMain.handle('create-local-folder', async (event, folderPath) => {
 });
 
 // rename file
-ipcMain.handle('rename-local-file', async (event, oldPath, newPath) => {
-  await fs.rename(oldPath, newPath);
-  return true;
-});
+ipcMain.handle('rename-local-file', (event, oldPath, newPath) => renameLocalItem(oldPath, newPath));
 
 // Reveal file or folder in Explorer / Finder / file manager
 ipcMain.handle('show-item-in-folder', async (event, fullPath) => {

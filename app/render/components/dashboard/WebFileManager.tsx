@@ -118,6 +118,7 @@ import { getBackendDefinedErrorMessage, getErrorMessage } from '@/utils/common/a
 import { getWSIBaseName, isH5Convertible, isWSI, isZarr, isZarrDir, isZarrZip } from '@/utils/dashboard/fileType.utils';
 import { isPublicReadOnlyPath, isWriteBlockedPath } from '@/utils/common/pathAccess.utils';
 import { shortHashFromString, validateItemName } from '@/utils/common/string.utils';
+import runExclusive, { runExclusiveByKey } from '@/utils/common/runExclusive';
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@radix-ui/react-hover-card";
 import {
   Archive, ArchiveRestore,
@@ -1428,7 +1429,22 @@ const WebFileManager = ({ initialPath: initialPathProp }: WebFileManagerProps = 
     }
   };
 
-  const handleWsiUpload = async (relativePath: string) => {
+  // One slide open at a time: a double click (or a click while the first
+  // open is still running) would otherwise create two viewer instances and
+  // push the route twice.
+  const openingSlideRef = useRef(false);
+  const handleWsiUpload = (path: string) => runExclusive(openingSlideRef, () => openWsi(path));
+  // H5 files whose convert request is in flight; `conversionJobs` only has them once
+  // it answers, so a second click would send another request whose 409 drops the job.
+  const convertStartingRef = useRef<Set<string>>(new Set());
+  // Held while create-folder / rename runs; the dialog stays open until it finishes,
+  // so a second click or Enter would send it again.
+  const dialogSubmitBusyRef = useRef(false);
+  // Mirrors the ref for rendering: the dialog can't be dismissed while it runs, so a
+  // second dialog can't open, lose its submit to the lock, and be closed by this one.
+  const [dialogSubmitting, setDialogSubmitting] = useState(false);
+
+  const openWsi = async (relativePath: string) => {
     dispatch(setWsiOpening(true)); // full-screen loading cover until the viewer renders
     try {
       console.log('FileManager: Starting WSI upload for:', relativePath);
@@ -1502,37 +1518,39 @@ const WebFileManager = ({ initialPath: initialPathProp }: WebFileManagerProps = 
       return;
     }
 
-    try {
-      const job = await enqueueH5ToZarr({
-        source_path: item.path,
-        overwrite: true,
-      });
+    await runExclusiveByKey(convertStartingRef.current, item.path, async () => {
+      try {
+        const job = await enqueueH5ToZarr({
+          source_path: item.path,
+          overwrite: true,
+        });
 
-      setConversionJobs(prev => ({
-        ...prev,
-        [item.path]: {
-          jobId: job.jobId,
-          status: job.status,
-          error: job.error ?? null,
-          result: job.result,
-          enqueuedAt: job.enqueuedAt,
-          startedAt: job.startedAt ?? null,
-          finishedAt: job.finishedAt ?? null,
-          originalPath: item.path,
-          serverSourcePath: job.sourcePath || item.path,
-          serverTargetPath: job.targetPath,
-        },
-      }));
+        setConversionJobs(prev => ({
+          ...prev,
+          [item.path]: {
+            jobId: job.jobId,
+            status: job.status,
+            error: job.error ?? null,
+            result: job.result,
+            enqueuedAt: job.enqueuedAt,
+            startedAt: job.startedAt ?? null,
+            finishedAt: job.finishedAt ?? null,
+            originalPath: item.path,
+            serverSourcePath: job.sourcePath || item.path,
+            serverTargetPath: job.targetPath,
+          },
+        }));
 
-      toast.success('Conversion task has been queued.');
-    } catch (err: any) {
-      toast.error(getConversionErrorMessage(err, 'Failed to start conversion task.'));
-      setConversionJobs(prev => {
-        const next = { ...prev };
-        delete next[item.path];
-        return next;
-      });
-    }
+        toast.success('Conversion task has been queued.');
+      } catch (err: any) {
+        toast.error(getConversionErrorMessage(err, 'Failed to start conversion task.'));
+        setConversionJobs(prev => {
+          const next = { ...prev };
+          delete next[item.path];
+          return next;
+        });
+      }
+    });
   };
 
 
@@ -2446,14 +2464,19 @@ const WebFileManager = ({ initialPath: initialPathProp }: WebFileManagerProps = 
     if (nameError) { toast.error(nameError); return; }
     // Append to current relative path
     const newPath = currentDirectory ? `${currentDirectory}/${folderName}/` : `${folderName}/`;
-    try {
-      await apiCreateFolder(newPath);
-      await fetchFiles(currentDirectory); // Refresh
-      toast.success('Folder created successfully');
-    } catch(err: any) {
-      toast.error(getErrorMessage(err, 'Failed to create folder'));
-    }
-    finally { setDialog(null); }
+    await runExclusive(dialogSubmitBusyRef, async () => {
+      setDialogSubmitting(true);
+      try {
+        await apiCreateFolder(newPath);
+        await fetchFiles(currentDirectory); // Refresh
+        toast.success('Folder created successfully');
+      } catch(err: any) {
+        toast.error(getErrorMessage(err, 'Failed to create folder'));
+      } finally {
+        setDialogSubmitting(false);
+        setDialog(null);
+      }
+    });
   };
 
   const handleRename = async (newName: string) => {
@@ -2463,21 +2486,26 @@ const WebFileManager = ({ initialPath: initialPathProp }: WebFileManagerProps = 
     const oldPath = dialog.path;
     const dir = oldPath.includes('/') ? oldPath.substring(0, oldPath.lastIndexOf('/')) : '';
     const newPath = dir ? `${dir}/${newName}` : newName;
-    try {
-        await apiRenameFile(oldPath, newPath);
-        forgetSelectedPaths([oldPath]);
-        await fetchFiles(currentDirectory);
-        toast.success('Item renamed successfully');
-    } catch(err: any) {
-        if (err.status === 404) await fetchFiles(currentDirectory);
-        const message = getErrorMessage(err, 'Failed to rename item');
-        if (err.status === 409) {
-            toast.warning(message);
-        } else {
-            toast.error(message);
-        }
-    }
-    finally { setDialog(null); }
+    await runExclusive(dialogSubmitBusyRef, async () => {
+      setDialogSubmitting(true);
+      try {
+          await apiRenameFile(oldPath, newPath);
+          forgetSelectedPaths([oldPath]);
+          await fetchFiles(currentDirectory);
+          toast.success('Item renamed successfully');
+      } catch(err: any) {
+          if (err.status === 404) await fetchFiles(currentDirectory);
+          const message = getErrorMessage(err, 'Failed to rename item');
+          if (err.status === 409) {
+              toast.warning(message);
+          } else {
+              toast.error(message);
+          }
+      } finally {
+        setDialogSubmitting(false);
+        setDialog(null);
+      }
+    });
   };
 
   const handleDelete = async () => {
@@ -3330,7 +3358,7 @@ const WebFileManager = ({ initialPath: initialPathProp }: WebFileManagerProps = 
         const isRename = dialog.type === 'rename';
         const defaultValue = isRename ? dialog.path?.split('/').pop() : '';
         return (
-            <Dialog open onOpenChange={() => setDialog(null)}>
+            <Dialog open onOpenChange={(open) => { if (!open && !dialogSubmitting) setDialog(null); }}>
                 <DialogContent>
                     <DialogHeader>
                         <DialogTitle>{isRename ? 'Rename Item' : 'Create New Folder'}</DialogTitle>

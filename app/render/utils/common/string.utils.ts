@@ -124,6 +124,10 @@ export const validateItemName = (name: string): string | null => {
   if (!name || name.trim() === '') return 'Name cannot be empty.';
   if (name.trim() !== name) return 'Name cannot start or end with spaces.';
   if (name.includes('/')) return "Names cannot contain '/'.";
+  // '\' is a path separator on Windows: "x\..\..\a.svs" would move the item
+  // out of its folder. The rest are invalid in Windows file names.
+  if (/[\\:*?"<>|]/.test(name)) return 'Names cannot contain \\ : * ? " < > |';
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i.test(name)) return `'${name}' is a reserved name on Windows.`;
   if (name.includes('\0')) return 'Name contains invalid characters.';
   if (name === '.' || name === '..') return `'${name}' is a reserved name.`;
   if (name.startsWith('..')) return "Names cannot start with '..'.";
