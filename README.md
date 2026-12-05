@@ -171,6 +171,8 @@ Set in `app/service/.env.local`.
 | `LLM_API` | `chat` (default for custom base URLs) or `responses` (default on api.openai.com) |
 | `TL_SERVICE_ROOT` | Where `storage/` lives (slides, registry, logs); the desktop app uses its per-user data folder |
 | `TL_HOST` | Bind address, default `127.0.0.1` |
+| `TL_RENDERER_PORTS` | Ports the renderer may call the service from in a browser, default `3000-3099` (the desktop app passes the one it uses). Pages from any other origin are refused; see [docs/local-mode.md](docs/local-mode.md#network-exposure) |
+| `TL_ALLOWED_ORIGINS` | Extra browser origins allowed to call the service, e.g. `http://lab-host:3000` when the renderer is opened from another machine |
 | `PUBLIC_DATA_PATH` | Extra read-only data folder shown as `samples/Data` |
 | `TL_BUNDLE_BASE_URL` | HTTPS host for task node bundles (catalog + archives) |
 | `CODEEXEC_DOCKER` | Whether chat code execution uses Docker; default `auto` |
