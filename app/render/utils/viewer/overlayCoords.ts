@@ -16,7 +16,18 @@ export function getFullImageAabb(viewer: any): ViewportAabb | null {
   return { x1: 0, y1: 0, x2: Math.ceil(size.x), y2: Math.ceil(size.y) };
 }
 
-export function getVisibleImageCoordinates(viewer: any): VisibleImageCoordinates | null {
+/** Placeholder screen rect for callers that only need the image AABB. */
+const NO_SCREEN: VisibleImageCoordinates['screen'] = Object.freeze({ x: 0, y: 0, width: 0, height: 0 });
+
+/**
+ * `includeScreen: false` skips the screen rect: it costs a getBoundingClientRect()
+ * (a forced layout) and only the coordinate feed reads it, while the overlay
+ * session calls this on every pan/zoom frame.
+ */
+export function getVisibleImageCoordinates(
+  viewer: any,
+  { includeScreen = true }: { includeScreen?: boolean } = {},
+): VisibleImageCoordinates | null {
   if (!viewer?.viewport) return null;
   // Prefer current (true) bounds so mid-animation / settled frames match what's on screen.
   const viewportBounds =
@@ -24,14 +35,14 @@ export function getVisibleImageCoordinates(viewer: any): VisibleImageCoordinates
       ? viewer.viewport.getBounds(true)
       : viewer.viewport.getBounds();
   const tiledImage = viewer.world?.getItemAt?.(0);
-  const topLeft = tiledImage
-    ? tiledImage.viewportToImageCoordinates(viewportBounds.getTopLeft())
-    : viewer.viewport.viewportToImageCoordinates(viewportBounds.getTopLeft());
-  const bottomRight = tiledImage
-    ? tiledImage.viewportToImageCoordinates(viewportBounds.getBottomRight())
-    : viewer.viewport.viewportToImageCoordinates(viewportBounds.getBottomRight());
+  // OSD bounds are a rotated Rect. Opposite corners alone can collapse one
+  // axis at 45 degrees and exclude cells that are still visible on screen.
+  const corners = [viewportBounds.getTopLeft(), viewportBounds.getTopRight(),
+    viewportBounds.getBottomRight(), viewportBounds.getBottomLeft()].map((point: any) => tiledImage
+      ? tiledImage.viewportToImageCoordinates(point)
+      : viewer.viewport.viewportToImageCoordinates(point));
+  const xs = corners.map((point: any) => point.x), ys = corners.map((point: any) => point.y);
 
-  const viewerRect = viewer.element?.getBoundingClientRect?.() ?? { left: 0, top: 0, width: 0, height: 0 };
   const dpr = 1;
   // @ts-ignore - getRotation(current) exists at runtime
   const rotation = viewer.viewport.getRotation?.(true) || 0;
@@ -39,19 +50,24 @@ export function getVisibleImageCoordinates(viewer: any): VisibleImageCoordinates
   // floor/ceil so rounding never shrinks the visible AABB (edge cells would drop out).
   return {
     image: {
-      x1: Math.floor(Math.min(topLeft.x, bottomRight.x)),
-      y1: Math.floor(Math.min(topLeft.y, bottomRight.y)),
-      x2: Math.ceil(Math.max(topLeft.x, bottomRight.x)),
-      y2: Math.ceil(Math.max(topLeft.y, bottomRight.y)),
+      x1: Math.floor(Math.min(...xs)),
+      y1: Math.floor(Math.min(...ys)),
+      x2: Math.ceil(Math.max(...xs)),
+      y2: Math.ceil(Math.max(...ys)),
     },
-    screen: {
-      x: Math.round((window.screenLeft + viewerRect.left) * dpr),
-      y: Math.round((window.screenTop + viewerRect.top) * dpr),
-      width: Math.round(viewerRect.width * dpr),
-      height: Math.round(viewerRect.height * dpr),
-    },
+    screen: includeScreen ? screenRectOf(viewer, dpr) : NO_SCREEN,
     dpr,
     rotation,
+  };
+}
+
+function screenRectOf(viewer: any, dpr: number): VisibleImageCoordinates['screen'] {
+  const viewerRect = viewer.element?.getBoundingClientRect?.() ?? { left: 0, top: 0, width: 0, height: 0 };
+  return {
+    x: Math.round((window.screenLeft + viewerRect.left) * dpr),
+    y: Math.round((window.screenTop + viewerRect.top) * dpr),
+    width: Math.round(viewerRect.width * dpr),
+    height: Math.round(viewerRect.height * dpr),
   };
 }
 

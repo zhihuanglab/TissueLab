@@ -64,3 +64,33 @@ export const parseOvrClassifierPaths = (value: unknown): Record<string, string> 
   ));
   return Object.keys(map).length ? map : undefined;
 };
+
+/** A type as the slide counts its marks: as the type, or as "not" it. */
+export type OvrMarkedClass = { name: string; count?: number; negativeCount?: number };
+
+const marksType = (c: OvrMarkedClass) => (c.count ?? 0) > 0 || (c.negativeCount ?? 0) > 0;
+const sameTypeName = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
+
+/**
+ * A one-vs-rest save map without the loaded types nothing on this slide marks
+ * (as the type or as "not" it). Retrained, such a type learns the slide's other
+ * cells as its "rest", its own among them, and can collapse (Macrophage marked
+ * alone took Tumor from 199,637 cells to 18): it is used as its file has it.
+ * Applies only when the slide has counted marks; types with no file stay.
+ * Undefined when no destination is left.
+ */
+export function withoutUnmarkedLoadedSaves(
+  save: Record<string, string> | undefined,
+  load: unknown,
+  classes: ReadonlyArray<OvrMarkedClass>,
+): Record<string, string> | undefined {
+  if (!save || !classes.some(marksType)) return save;
+  const loaded = Object.keys(parseOvrClassifierPaths(load) ?? {});
+  const unmarked = classes
+    .filter((c) => !marksType(c) && loaded.some((type) => sameTypeName(type, c.name)))
+    .map((c) => c.name);
+  const entries = Object.entries(save);
+  const kept = entries.filter(([type]) => !unmarked.some((name) => sameTypeName(name, type)));
+  if (kept.length === entries.length) return save;
+  return kept.length ? Object.fromEntries(kept) : undefined;
+}

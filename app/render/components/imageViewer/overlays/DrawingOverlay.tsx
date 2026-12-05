@@ -57,6 +57,14 @@ const centroidVertexShaderSource = `#version 300 es
     in float a_highlight;
 
     out vec4 v_color;
+    // Position inside the dot, in radii: the fragment shader cuts the disc out
+    // of the quad, so a dot is 2 triangles, not 16.
+    out vec2 v_uv;
+    // Dot radius in canvas pixels, for a one-pixel antialiased edge.
+    out float v_radiusPx;
+    // 0 for a dot too small to have a shape (drawn as a plain square of the
+    // disc's area), 1 for a dot drawn as an antialiased disc.
+    out float v_round;
 
     void main() {
       // Transform image coordinates to viewer coordinates using matrix
@@ -67,8 +75,18 @@ const centroidVertexShaderSource = `#version 300 es
       vec2 ndc = (viewerPos.xy / u_canvasSize) * 2.0 - 1.0;
       ndc.y = -ndc.y; // Flip Y coordinate
 
-      // Apply circle position and scale
-      gl_Position = vec4(ndc + a_position * u_scale, 0.0, 1.0);
+      // From a 2px radius up the quad is half a pixel wider than the dot, so
+      // the antialiased edge is not clipped by it. Below a 1px radius a disc
+      // and a square look the same, and that fringe would multiply the pixels
+      // a whole slide of dots touches: there the quad is the square with the
+      // disc's area (side = radius * sqrt(pi)) and multisampling does the edge.
+      float radiusPx = u_scale.x * u_canvasSize.x * 0.5;
+      float roundness = clamp(radiusPx - 1.0, 0.0, 1.0);
+      float grow = mix(0.8862, (radiusPx + 0.5) / radiusPx, roundness);
+      v_uv = a_position * grow;
+      v_radiusPx = radiusPx;
+      v_round = roundness;
+      gl_Position = vec4(ndc + a_position * (u_scale * grow), 0.0, 1.0);
 
       vec3 base = texelFetch(u_palette, ivec2(int(a_paletteIndex + 0.5), 0), 0).rgb;
       bool highlighted = a_highlight > 0.5;
@@ -79,10 +97,32 @@ const centroidVertexShaderSource = `#version 300 es
     }
   `;
 
+// Centroid fragment shader: a disc cut out of the instance quad, with a
+// one-pixel coverage ramp at its edge.
+const centroidFragmentShaderSource = `#version 300 es
+    precision highp float;
+    in vec4 v_color;
+    in vec2 v_uv;
+    in float v_radiusPx;
+    in float v_round;
+    out vec4 fragColor;
+
+    void main() {
+      float d = length(v_uv);
+      float coverage = mix(1.0, clamp((1.0 - d) * v_radiusPx + 0.5, 0.0, 1.0), v_round);
+      fragColor = vec4(v_color.rgb, v_color.a * coverage);
+    }
+  `;
+
 // Polygon vertex shader
+//
+// The fill's opacity is the u_alpha uniform, not baked into the colour buffer,
+// so the opacity slider re-uploads nothing. The edge pass sets it to 1 (its
+// stroke alpha is the constant colour attribute).
 const polygonVertexShaderSource = `#version 300 es
     uniform mat3 u_imageToViewer;
     uniform vec2 u_canvasSize;
+    uniform float u_alpha;
 
     in vec2 a_position;
     in vec4 a_color;
@@ -97,7 +137,7 @@ const polygonVertexShaderSource = `#version 300 es
       ndc.y = -ndc.y;
       
       gl_Position = vec4(ndc, 0.0, 1.0);
-      v_color = a_color;
+      v_color = vec4(a_color.rgb, a_color.a * u_alpha);
     }
   `;
 
@@ -143,36 +183,44 @@ const createProgram = (gl: WebGL2RenderingContext, vertexShader: WebGLShader, fr
 };
 
 /**
- * One centroid dot, as an independent triangle list. The draw call needs the
- * vertex count, so it derives from the same constant — a literal here drew a
- * partial (or over-long) circle whenever the segment count changed.
+ * One centroid dot is a 4-vertex quad (triangle strip); the fragment shader
+ * cuts the disc out of it. A 16-segment triangle fan per cell was 48 vertices
+ * per dot — tens of millions per frame on a whole slide of cells.
  */
-const CENTROID_CIRCLE_SEGMENTS = 16;
-const CENTROID_CIRCLE_VERTICES = CENTROID_CIRCLE_SEGMENTS * 3;
+const CENTROID_QUAD_VERTICES = 4;
+const CENTROID_QUAD = new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]);
 
-const createCircleVertices = (segments: number) => {
-  const vertices: number[] = [];
-  for (let i = 0; i < segments; i++) {
-    const angle1 = (i / segments) * Math.PI * 2;
-    const angle2 = ((i + 1) / segments) * Math.PI * 2;
+/**
+ * An alpha as the byte it used to be baked in as. The fill colours are
+ * normalised unsigned bytes, so the alpha the GPU saw was round(a * 255) / 255;
+ * the uniform keeps exactly that value.
+ */
+const byteAlpha = (alpha: number) => Math.round(alpha * 255) / 255;
 
-    // Center vertex
-    vertices.push(0, 0);
-
-    // First point on circle
-    vertices.push(
-      Math.cos(angle1),
-      Math.sin(angle1)
-    );
-
-    // Second point on circle
-    vertices.push(
-      Math.cos(angle2),
-      Math.sin(angle2)
-    );
-  }
-  return vertices;
+// Scratch storage for redraw(), which runs on every pan/zoom frame. Matrices,
+// vectors and uniform payloads are rewritten in place instead of allocated per
+// frame; each value is consumed synchronously (gl.uniform* copies), so sharing
+// them across overlay instances is safe.
+const REDRAW_SCRATCH = {
+  imageToViewport: mat2d.create(),
+  rotation: mat2d.create(),
+  viewportToViewer: mat2d.create(),
+  imageToViewer: mat2d.create(),
+  mat3: new Float32Array(9),
+  // Float64, like the JS arrays it replaces, so scale/translate inputs keep full precision.
+  vec: new Float64Array(2),
+  uniform2: new Float32Array(2),
 };
+function scratchVec(x: number, y: number): Float64Array {
+  REDRAW_SCRATCH.vec[0] = x;
+  REDRAW_SCRATCH.vec[1] = y;
+  return REDRAW_SCRATCH.vec;
+}
+function scratchUniform2(x: number, y: number): Float32Array {
+  REDRAW_SCRATCH.uniform2[0] = x;
+  REDRAW_SCRATCH.uniform2[1] = y;
+  return REDRAW_SCRATCH.uniform2;
+}
 
 // Ray casting over flat contour coords [x0, y0, x1, y1, ...].
 const isPointInPolygon = (x: number, y: number, polygonPoints: Int32Array | null): boolean => {
@@ -254,6 +302,7 @@ const DrawingOverlay: React.FC<DrawingOverlayProps> = ({
     polygon: {
       imageToViewer: WebGLUniformLocation | null;
       canvasSize: WebGLUniformLocation | null;
+      alpha: WebGLUniformLocation | null;
     };
   } | null>(null);
 
@@ -487,13 +536,18 @@ const DrawingOverlay: React.FC<DrawingOverlayProps> = ({
       }
     }
 
-    const hasOverrides = annotationTypes.size > 0;
-    const overrideSlot = new Map<string, number>();
-    if (hasOverrides) {
-      for (const [id, entry] of annotationTypes) {
-        overrideSlot.set(id, addColor(entry.color || '#808080'));
-      }
+    // Keyed by numeric cell id: the per-centroid lookup below runs once per
+    // cell, and String(id) + a string-keyed Map there cost a large share of a
+    // whole-slide rebuild whenever any cell had been corrected. Only keys that
+    // are an id's own string form are kept — no other key could ever match
+    // String(id) — while every entry still claims its palette slot in order.
+    const overrideSlot = new Map<number, number>();
+    for (const [key, entry] of annotationTypes) {
+      const slot = addColor(entry.color || '#808080');
+      const id = Number(key);
+      if (Number.isInteger(id) && String(id) === key) overrideSlot.set(id, slot);
     }
+    const hasOverrides = overrideSlot.size > 0;
 
     if (overflowed) {
       // 255 distinct overlay colours is far past any real nuclei taxonomy; if it
@@ -506,7 +560,7 @@ const DrawingOverlay: React.FC<DrawingOverlayProps> = ({
 
     const slotFor = (idx: number, class_id: number): number => {
       if (hasOverrides) {
-        const slot = overrideSlot.get(String(idx));
+        const slot = overrideSlot.get(idx);
         if (slot !== undefined) return slot;
       }
       if (class_id > -1 && class_id < classSlot.length) return classSlot[class_id];
@@ -588,7 +642,6 @@ const DrawingOverlay: React.FC<DrawingOverlayProps> = ({
 
     const vertices = new Float32Array(totalVertices * 2);
     const colors = new Uint8Array(totalVertices * 4);
-    const fillAlpha = Math.round(overlayAlpha * 255);
     // Use 32-bit indices to support large vertex counts (>65535)
     const indices = new Uint32Array(totalIndices);
     let vertexIndex = 0;
@@ -624,7 +677,8 @@ const DrawingOverlay: React.FC<DrawingOverlayProps> = ({
           colors[vertexIndex * 4] = finalColor[0];
           colors[vertexIndex * 4 + 1] = finalColor[1];
           colors[vertexIndex * 4 + 2] = finalColor[2];
-          colors[vertexIndex * 4 + 3] = fillAlpha;
+          // Opaque here; the fill opacity is the u_alpha uniform at draw time.
+          colors[vertexIndex * 4 + 3] = 255;
 
           vertexIndex++;
         }
@@ -645,7 +699,9 @@ const DrawingOverlay: React.FC<DrawingOverlayProps> = ({
       indices,
       count: indexIndex
     };
-  }, [annotations, annotationTypes, annotationTypesVersion, hexToRgb, nucleiClasses, overlayAlpha, filterOnlyHighlight]);
+    // Deliberately no overlayAlpha — it is a uniform, so listing it here would
+    // rebuild every polygon each time the opacity slider moved.
+  }, [annotations, annotationTypes, annotationTypesVersion, hexToRgb, nucleiClasses, filterOnlyHighlight]);
 
   // Find centroid id (index) nearest to (cx, cy); centroids are [id, x, y, classId] per row, same scale as boundary
   const findNearestCentroidId = useCallback((cx: number, cy: number): number | null => {
@@ -795,37 +851,43 @@ const DrawingOverlay: React.FC<DrawingOverlayProps> = ({
     const pixelFromPointRatio = containerInnerSize.x / boundsNoRotate.width;
 
     // gl-matrix Acceleration
-    const imageToViewportMat = mat2d.create();
-    mat2d.scale(imageToViewportMat, imageToViewportMat, [
+    const imageToViewportMat = mat2d.identity(REDRAW_SCRATCH.imageToViewport);
+    mat2d.scale(imageToViewportMat, imageToViewportMat, scratchVec(
       1 / dimX,
       1 / dimY / contentAspectX,
-    ]);
+    ));
 
-    const rotationMat = mat2d.create();
+    const rotationMat = mat2d.identity(REDRAW_SCRATCH.rotation);
     const center = viewer.viewport.getCenter(true);
     // @ts-ignore - getRotation supports current parameter but types are incomplete
     const rotationDegree = viewer.viewport.getRotation(true); // Get current rotation degree
     if (rotationDegree !== 0) {
-      mat2d.translate(rotationMat, rotationMat, [center.x, center.y]);
+      mat2d.translate(rotationMat, rotationMat, scratchVec(center.x, center.y));
       mat2d.rotate(rotationMat, rotationMat, (rotationDegree * Math.PI) / 180);
-      mat2d.translate(rotationMat, rotationMat, [-center.x, -center.y]);
+      mat2d.translate(rotationMat, rotationMat, scratchVec(-center.x, -center.y));
     }
 
-    const viewportToViewerMat = mat2d.create();
-    mat2d.scale(viewportToViewerMat, viewportToViewerMat, [pixelFromPointRatio, pixelFromPointRatio]);
-    mat2d.translate(viewportToViewerMat, viewportToViewerMat, [-boundsTopLeft.x, -boundsTopLeft.y]);
-    mat2d.translate(viewportToViewerMat, viewportToViewerMat, [marginLeft, marginTop]);
+    const viewportToViewerMat = mat2d.identity(REDRAW_SCRATCH.viewportToViewer);
+    mat2d.scale(viewportToViewerMat, viewportToViewerMat, scratchVec(pixelFromPointRatio, pixelFromPointRatio));
+    mat2d.translate(viewportToViewerMat, viewportToViewerMat, scratchVec(-boundsTopLeft.x, -boundsTopLeft.y));
+    mat2d.translate(viewportToViewerMat, viewportToViewerMat, scratchVec(marginLeft, marginTop));
 
-    const imageToViewerMat = mat2d.create();
+    const imageToViewerMat = REDRAW_SCRATCH.imageToViewer;
     mat2d.multiply(imageToViewerMat, viewportToViewerMat, rotationMat);
     mat2d.multiply(imageToViewerMat, imageToViewerMat, imageToViewportMat);
 
-    // Convert mat2d to mat3 for shader
-    const imageToViewerMat3 = [
-      imageToViewerMat[0], imageToViewerMat[1], 0,
-      imageToViewerMat[2], imageToViewerMat[3], 0,
-      imageToViewerMat[4], imageToViewerMat[5], 1
-    ];
+    // Convert mat2d to mat3 for shader. A Float32Array, so the
+    // uniformMatrix3fv calls below need no JS-array conversion.
+    const imageToViewerMat3 = REDRAW_SCRATCH.mat3;
+    imageToViewerMat3[0] = imageToViewerMat[0];
+    imageToViewerMat3[1] = imageToViewerMat[1];
+    imageToViewerMat3[2] = 0;
+    imageToViewerMat3[3] = imageToViewerMat[2];
+    imageToViewerMat3[4] = imageToViewerMat[3];
+    imageToViewerMat3[5] = 0;
+    imageToViewerMat3[6] = imageToViewerMat[4];
+    imageToViewerMat3[7] = imageToViewerMat[5];
+    imageToViewerMat3[8] = 1;
 
     // Apply flip effect similar to annotorious-openseadragon's approach
     if (flipped) {
@@ -841,8 +903,8 @@ const DrawingOverlay: React.FC<DrawingOverlayProps> = ({
       gl.useProgram(centroidProgramRef.current);
       gl.bindVertexArray(centroidVaoRef.current);
 
-      gl.uniform2fv(centroidUniforms.scale, [pointSize / canvas.width, pointSize / canvas.height]);
-      gl.uniform2fv(centroidUniforms.canvasSize, [canvas.width, canvas.height]);
+      gl.uniform2fv(centroidUniforms.scale, scratchUniform2(pointSize / canvas.width, pointSize / canvas.height));
+      gl.uniform2fv(centroidUniforms.canvasSize, scratchUniform2(canvas.width, canvas.height));
       gl.uniformMatrix3fv(centroidUniforms.imageToViewer, false, imageToViewerMat3);
 
       // Colour: a palette texture plus two alphas, so recolouring never
@@ -857,9 +919,9 @@ const DrawingOverlay: React.FC<DrawingOverlayProps> = ({
       // The count is written in the same effect that uploads the buffer, so it
       // cannot outrun it — the old Math.min/<= dance could never fire.
       gl.drawArraysInstanced(
-        gl.TRIANGLES,
+        gl.TRIANGLE_STRIP,
         0,
-        CENTROID_CIRCLE_VERTICES,
+        CENTROID_QUAD_VERTICES,
         uploadedCentroidsRef.current.instanceCount,
       );
     }
@@ -871,8 +933,10 @@ const DrawingOverlay: React.FC<DrawingOverlayProps> = ({
       gl.useProgram(polygonProgramRef.current);
       gl.bindVertexArray(polygonVaoRef.current);
 
-      gl.uniform2fv(polygonUniforms.canvasSize, [canvas.width, canvas.height]);
+      gl.uniform2fv(polygonUniforms.canvasSize, scratchUniform2(canvas.width, canvas.height));
       gl.uniformMatrix3fv(polygonUniforms.imageToViewer, false, imageToViewerMat3);
+      // Fill opacity, quantised to the byte it used to be baked in as.
+      gl.uniform1f(polygonUniforms.alpha, byteAlpha(overlayAlpha));
 
       // Bind element array buffer
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, polygonBuffersRef.current.indices);
@@ -888,8 +952,10 @@ const DrawingOverlay: React.FC<DrawingOverlayProps> = ({
       gl.useProgram(polygonProgramRef.current);
       gl.bindVertexArray(polygonEdgeVaoRef.current);
 
-      gl.uniform2fv(polygonUniforms.canvasSize, [canvas.width, canvas.height]);
+      gl.uniform2fv(polygonUniforms.canvasSize, scratchUniform2(canvas.width, canvas.height));
       gl.uniformMatrix3fv(polygonUniforms.imageToViewer, false, imageToViewerMat3);
+      // The stroke's alpha is in its constant colour below.
+      gl.uniform1f(polygonUniforms.alpha, 1.0);
 
       // The stroke colour, as a constant generic vertex attribute rather than a
       // per-vertex buffer. Set per draw: the current value of a generic vertex
@@ -955,7 +1021,9 @@ const DrawingOverlay: React.FC<DrawingOverlayProps> = ({
     const fragmentShader = createShader(gl, gl.FRAGMENT_SHADER, fragmentShaderSource);
     if (!centroidVertexShader || !fragmentShader) return;
 
-    const centroidProgram = createProgram(gl, centroidVertexShader, fragmentShader);
+    const centroidFragmentShader = createShader(gl, gl.FRAGMENT_SHADER, centroidFragmentShaderSource);
+    if (!centroidFragmentShader) return;
+    const centroidProgram = createProgram(gl, centroidVertexShader, centroidFragmentShader);
     if (!centroidProgram) return;
     centroidProgramRef.current = centroidProgram;
 
@@ -969,6 +1037,7 @@ const DrawingOverlay: React.FC<DrawingOverlayProps> = ({
 
     // Cleanup shaders
     gl.deleteShader(centroidVertexShader);
+    gl.deleteShader(centroidFragmentShader);
     gl.deleteShader(polygonVertexShader);
     gl.deleteShader(fragmentShader);
 
@@ -999,10 +1068,9 @@ const DrawingOverlay: React.FC<DrawingOverlayProps> = ({
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
-    // Create and upload circle vertices (only once)
-    const circleVertices = createCircleVertices(CENTROID_CIRCLE_SEGMENTS);
+    // The instance quad (only once)
     gl.bindBuffer(gl.ARRAY_BUFFER, centroidPositionBuffer);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(circleVertices), gl.STATIC_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, CENTROID_QUAD, gl.STATIC_DRAW);
 
     // Set up position attribute
     const positionLocation = gl.getAttribLocation(centroidProgram, "a_position");
@@ -1108,6 +1176,7 @@ const DrawingOverlay: React.FC<DrawingOverlayProps> = ({
       polygon: {
         imageToViewer: gl.getUniformLocation(polygonProgram, 'u_imageToViewer'),
         canvasSize: gl.getUniformLocation(polygonProgram, 'u_canvasSize'),
+        alpha: gl.getUniformLocation(polygonProgram, 'u_alpha'),
       },
     };
 
@@ -1188,9 +1257,13 @@ const DrawingOverlay: React.FC<DrawingOverlayProps> = ({
     updateOverlay();
 
     viewer.addHandler("update-viewport", updateOverlay);
+    viewer.addHandler("flip", updateOverlay);
+    viewer.addHandler("rotate", updateOverlay);
 
     return () => {
       viewer.removeHandler("update-viewport", updateOverlay);
+      viewer.removeHandler("flip", updateOverlay);
+      viewer.removeHandler("rotate", updateOverlay);
     };
   }, [viewer]);
 

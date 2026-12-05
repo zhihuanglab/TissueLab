@@ -175,8 +175,8 @@ class TaskScheduler:
 
         A task is ready if:
         1. Its status is 'pending'
-        2. All its dependencies are completed
-        3. No dependencies have failed
+        2. No dependency failed or was cancelled (else it is cancelled too)
+        3. All its dependencies are completed
         4. Its model is not currently busy
 
         Returns:
@@ -189,32 +189,39 @@ class TaskScheduler:
             if execution.status not in ['running', 'queued']:
                 continue
 
+            cancelled_nodes = {
+                t.node_name for t in execution.tasks.values() if t.status == 'cancelled'
+            }
+
             for task in execution.tasks.values():
                 # Skip if already running, completed, failed, or cancelled
                 # Include 'ready' tasks that weren't dispatched in previous loop
                 if task.status not in ['pending', 'ready']:
                     continue
 
-                # Check if all dependencies are completed
+                # Checked before "all completed": a failed dependency never
+                # completes, so the task would otherwise wait forever and keep the
+                # execution active. Cancelled dependencies count too, so the
+                # cancellation reaches every task further down the chain.
+                deps_failed = any(
+                    dep_node in execution.failed_tasks or dep_node in cancelled_nodes
+                    for dep_node in task.dependencies
+                )
+
+                if deps_failed:
+                    task.status = 'cancelled'
+                    task.error = "Dependency task failed"
+                    task.completed_at = time.time()
+                    cancelled_nodes.add(task.node_name)
+                    logger.info(f"Task {task.task_id} cancelled - dependency failed")
+                    continue
+
                 deps_satisfied = all(
                     dep_node in execution.completed_tasks
                     for dep_node in task.dependencies
                 )
 
                 if not deps_satisfied:
-                    continue
-
-                # Check if any dependency failed
-                deps_failed = any(
-                    dep_node in execution.failed_tasks
-                    for dep_node in task.dependencies
-                )
-
-                if deps_failed:
-                    # Mark task as cancelled since dependency failed
-                    task.status = 'cancelled'
-                    task.error = "Dependency task failed"
-                    logger.info(f"Task {task.task_id} cancelled - dependency failed")
                     continue
 
                 # Check if model is available (including claimed / in-flight runners)
@@ -682,7 +689,12 @@ class TaskScheduler:
 
             # Workflow is done
 
-            if execution.failed_tasks:
+            # A cancelled task here was not cancelled by Stop (a cancelling
+            # execution is skipped above): its node gave up, so the run did not
+            # finish and must not be reported completed.
+            if execution.failed_tasks or any(
+                task.status == 'cancelled' for task in execution.tasks.values()
+            ):
                 execution.status = 'error'
                 _release_user_active_execution(execution.uid, execution_id)
                 if execution.uid in user_workflow_status and _execution_owns_user_ui(

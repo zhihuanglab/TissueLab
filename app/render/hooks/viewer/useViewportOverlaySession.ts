@@ -361,7 +361,7 @@ export function useViewportOverlaySession(params: UseViewportOverlaySessionParam
                 instanceId: typeof instanceId === 'string' ? instanceId : '',
                 path: pathRef.current || '',
                 data: effect.data,
-                viewport: getVisibleImageCoordinates(viewerRef.current)?.image ?? null,
+                viewport: getVisibleImageCoordinates(viewerRef.current, { includeScreen: false })?.image ?? null,
               });
               if (!resolved.skip) {
                 updateCentroids(EMPTY_CENTROIDS);
@@ -646,7 +646,9 @@ export function useViewportOverlaySession(params: UseViewportOverlaySessionParam
     }) => {
       const viewer = viewerRef.current;
       if (!viewer?.viewport) return;
-      const coordinates = getVisibleImageCoordinates(viewer);
+      // The screen rect (a forced layout) is only for the coordinate feed below.
+      const publishCoordinates = hasViewerCoordinateConsumers();
+      const coordinates = getVisibleImageCoordinates(viewer, { includeScreen: publishCoordinates });
       if (!coordinates) return;
 
       const path = pathRef.current || '';
@@ -660,7 +662,7 @@ export function useViewportOverlaySession(params: UseViewportOverlaySessionParam
       // subscribed selector in the app and schedules a React render, so publish
       // only while something is actually reading the feed (see
       // viewerCoordinateFeed) — normally nothing is.
-      if (hasViewerCoordinateConsumers()) {
+      if (publishCoordinates) {
         const viewportCoordKey = coordKeyOf(coordinates.image);
         if (lastDispatchedCoordKeyRef.current !== viewportCoordKey) {
           lastDispatchedCoordKeyRef.current = viewportCoordKey;

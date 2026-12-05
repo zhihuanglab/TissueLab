@@ -20,14 +20,12 @@
 
 import type { GraphNode } from "@/types/graph.types"
 import type { WorkflowPanel } from "@/store/slices/chat/workflowSlice"
-import { classifiersService } from "@/services/classifier/community"
-import { saveClassifierFileOnServer } from "@/services/classifier/storage"
 import {
   extractClassifierPathRefs,
   rewriteCommunityRefsToLocalPaths,
   rewriteLoadedClassifierRefsToLocalInNodes,
 } from "@/utils/agent/workflow/publishScan"
-import { normalizePathForSegClassifierApi } from "@/utils/agent/graph/classifierExport"
+import { saveCommunityClassifier } from "@/utils/agent/workflow/saveCommunityClassifier"
 
 export interface ResolveCommunityClassifiersOptions {
   panelStates: Record<string, WorkflowPanel>
@@ -69,12 +67,6 @@ function detectWebMode(explicit?: boolean): boolean {
   return !(window as any).electron
 }
 
-function joinPath(folder: string, fileName: string): string {
-  const sep = folder.includes("\\") ? "\\" : "/"
-  const trimmed = folder.replace(/[/\\]+$/, "")
-  return `${trimmed}${sep}${fileName}`
-}
-
 export async function resolveCommunityClassifiers(
   opts: ResolveCommunityClassifiersOptions,
 ): Promise<ResolveCommunityClassifiersResult> {
@@ -108,30 +100,15 @@ export async function resolveCommunityClassifiers(
     done += 1
     opts.onProgress?.(done, totalRefs)
     try {
-      const { bytes, fileName: cloudFileName } =
-        await classifiersService.downloadClassifier(communityId)
-      // Cloud filename wins. Legacy `download-link` responses without
-      // file_name fall back to `<communityId>.tlcls` so re-downloads of
-      // the same id are idempotent.
-      const fileName =
-        cloudFileName ||
-        (communityId.toLowerCase().endsWith(".tlcls")
-          ? communityId
-          : `${communityId}.tlcls`)
-      const destFull = joinPath(opts.destinationFolder, fileName)
-      const apiPath = webMode
-        ? normalizePathForSegClassifierApi(destFull)
-        : destFull.replace(/\\/g, "/")
-
-      // Base64-encode in chunks to avoid `Maximum call stack size`
-      // when the classifier weights are large.
-      let binary = ""
-      for (let i = 0; i < bytes.length; i += 0x8000) {
-        binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
-      }
-      await saveClassifierFileOnServer(
-        { path: apiPath, content_base64: btoa(binary) },
-      )
+      // Cloud filename wins (legacy responses without file_name fall back
+      // to `<communityId>.tlcls`). Never overwrites a same-named file (it
+      // may have been trained into): the same bytes are reused, else the
+      // service saves "name(N)". Its returned path is the one to use.
+      const destFull = await saveCommunityClassifier({
+        id: communityId,
+        folder: opts.destinationFolder,
+        isWebMode: webMode,
+      })
       refPathToLocalPath.set(refPath, destFull)
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)

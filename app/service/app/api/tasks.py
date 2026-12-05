@@ -18,6 +18,7 @@ from app.core.auth import AuthUser, get_auth_user, get_optional_auth_user
 from app.core.access import (
     authorize_read_or_response,
     authorize_read_or_response_async,
+    guard_classifier_saves,
     guard_instance_owner,
     guard_write_path,
     guard_write_path_async,
@@ -68,7 +69,7 @@ from app.utils.workflow.ovr_classifiers import (
     non_binary_ovr_classifiers,
     non_binary_ovr_message,
 )
-from app.utils.workflow.path_fields import convert_paths_recursive
+from app.utils.workflow.path_fields import classifier_save_paths, convert_paths_recursive
 from app.utils.workflow.register import (
     list_available_conda_envs,
     stop_custom_node_env,
@@ -429,6 +430,11 @@ async def _patch_batch_items(raw_items: list, request: Request):
             return None, denied
         payload = raw.get("payload")
         if isinstance(payload, dict):
+            denied = await asyncio.to_thread(
+                guard_classifier_saves, request, classifier_save_paths(payload), "save classifier"
+            )
+            if denied is not None:
+                return None, denied
             payload = patch_paths_recursive(payload)
         patched_items.append({"path": path, "zarr_path": zarr_path, "payload": payload})
     ovr_error = await _non_binary_ovr_response([item["payload"] for item in patched_items])
@@ -769,6 +775,12 @@ async def start_workflow_from_frontend(frontend_data: dict, background_tasks: Ba
     # Check public read-only directory restriction BEFORE path processing
     zarr_path = frontend_data.get("zarr_path", "")
     _, denied = await guard_write_path_async(request, zarr_path, "run workflow")
+    if denied is not None:
+        return denied
+    # The classifiers the run trains into are writes too.
+    denied = await asyncio.to_thread(
+        guard_classifier_saves, request, classifier_save_paths(frontend_data), "save classifier"
+    )
     if denied is not None:
         return denied
     

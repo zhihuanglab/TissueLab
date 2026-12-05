@@ -42,6 +42,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { VirtualRows, renderBlockSpacer, renderTableSpacer, useIsDesktopLayout } from './FileManager/VirtualRows';
 
 import { validateItemName } from '@/utils/common/string.utils';
+import runExclusive, { runExclusiveByKey } from '@/utils/common/runExclusive';
 import { ConversionJobStatus, enqueueH5ToZarr, getConversionJobStatus } from '@/services/data.service';
 import { createInstance, getPreviewAsync, loadFileData, uploadFilePath } from '@/services/file.service';
 import { setCurrentImagePath, setSelectedFolder } from '@/store/slices/fileManagerSlice';
@@ -365,15 +366,16 @@ const LocalFileManager = () => {
   // open is still running) would otherwise create two viewer instances and
   // push the route twice.
   const openingSlideRef = useRef(false);
-  const handleWsiUpload = async (path: string) => {
-    if (openingSlideRef.current) return;
-    openingSlideRef.current = true;
-    try {
-      await openWsi(path);
-    } finally {
-      openingSlideRef.current = false;
-    }
-  };
+  const handleWsiUpload = (path: string) => runExclusive(openingSlideRef, () => openWsi(path));
+  // Held while create-folder / rename runs; the dialog stays open until it finishes,
+  // so a second click or Enter would run it again.
+  const dialogSubmitBusyRef = useRef(false);
+  // Mirrors the ref for rendering: the dialog can't be dismissed while it runs, so a
+  // second dialog can't open, lose its submit to the lock, and be closed by this one.
+  const [dialogSubmitting, setDialogSubmitting] = useState(false);
+  // H5 files whose convert request is in flight; `conversionJobs` only has them once
+  // it answers, so a second click would send another request whose 409 drops the job.
+  const convertStartingRef = useRef<Set<string>>(new Set());
 
   const openWsi = async (absolutePath: string) => {
     dispatch(setWsiOpening(true)); // full-screen loading cover until the viewer renders
@@ -642,14 +644,20 @@ const LocalFileManager = () => {
     if (nameError) { toast.error(nameError); return; }
     const sep = currentDirectory?.includes('\\') ? '\\' : '/';
     const newPath = currentDirectory ? `${currentDirectory}${sep}${folderName}` : folderName;
-    try {
-      await electron.invoke('create-local-folder', newPath);
-      await fetchFiles(currentDirectory);
-      toast.success('Folder created successfully');
-    } catch (err: any) {
-      // A toast only: the error slot replaces the whole listing.
-      toast.error(ipcErrorMessage(err, 'Failed to create folder'));
-    } finally { setDialog(null); }
+    await runExclusive(dialogSubmitBusyRef, async () => {
+      setDialogSubmitting(true);
+      try {
+        await electron.invoke('create-local-folder', newPath);
+        await fetchFiles(currentDirectory);
+        toast.success('Folder created successfully');
+      } catch (err: any) {
+        // A toast only: the error slot replaces the whole listing.
+        toast.error(ipcErrorMessage(err, 'Failed to create folder'));
+      } finally {
+        setDialogSubmitting(false);
+        setDialog(null);
+      }
+    });
   };
 
   const handleRename = async (newName: string) => {
@@ -665,14 +673,20 @@ const LocalFileManager = () => {
     const sep = oldPath.includes('\\') ? '\\' : '/';
     const newPath = dir ? `${dir}${sep}${newName}` : newName;
 
-    try {
-      await electron.invoke('rename-local-file', oldPath, newPath);
-      await fetchFiles(currentDirectory);
-      toast.success('Item renamed successfully');
-    } catch (err: any) {
-      // A toast only: the error slot replaces the whole listing.
-      toast.error(ipcErrorMessage(err, 'Failed to rename item'));
-    } finally { setDialog(null); }
+    await runExclusive(dialogSubmitBusyRef, async () => {
+      setDialogSubmitting(true);
+      try {
+        await electron.invoke('rename-local-file', oldPath, newPath);
+        await fetchFiles(currentDirectory);
+        toast.success('Item renamed successfully');
+      } catch (err: any) {
+        // A toast only: the error slot replaces the whole listing.
+        toast.error(ipcErrorMessage(err, 'Failed to rename item'));
+      } finally {
+        setDialogSubmitting(false);
+        setDialog(null);
+      }
+    });
   };
 
   const handleShowInSystemFileManager = useCallback(
@@ -699,38 +713,40 @@ const LocalFileManager = () => {
       return;
     }
 
-    try {
-      const job = await enqueueH5ToZarr({
-        source_path: item.path,
-        overwrite: true,
-      });
+    await runExclusiveByKey(convertStartingRef.current, item.path, async () => {
+      try {
+        const job = await enqueueH5ToZarr({
+          source_path: item.path,
+          overwrite: true,
+        });
 
-      setConversionJobs(prev => ({
-        ...prev,
-        [item.path]: {
-          jobId: job.jobId,
-          status: job.status,
-          error: job.error ?? null,
-          result: job.result,
-          enqueuedAt: job.enqueuedAt,
-          startedAt: job.startedAt ?? null,
-          finishedAt: job.finishedAt ?? null,
-          originalPath: item.path,
-          serverSourcePath: job.sourcePath || item.path,
-          serverTargetPath: job.targetPath,
-        },
-      }));
+        setConversionJobs(prev => ({
+          ...prev,
+          [item.path]: {
+            jobId: job.jobId,
+            status: job.status,
+            error: job.error ?? null,
+            result: job.result,
+            enqueuedAt: job.enqueuedAt,
+            startedAt: job.startedAt ?? null,
+            finishedAt: job.finishedAt ?? null,
+            originalPath: item.path,
+            serverSourcePath: job.sourcePath || item.path,
+            serverTargetPath: job.targetPath,
+          },
+        }));
 
-      toast.success('Conversion task has been queued.');
-    } catch (err: any) {
-      const errorMessage = getConversionErrorMessage(err, 'Failed to start conversion task.');
-      toast.error(errorMessage);
-      setConversionJobs(prev => {
-        const next = { ...prev };
-        delete next[item.path];
-        return next;
-      });
-    }
+        toast.success('Conversion task has been queued.');
+      } catch (err: any) {
+        const errorMessage = getConversionErrorMessage(err, 'Failed to start conversion task.');
+        toast.error(errorMessage);
+        setConversionJobs(prev => {
+          const next = { ...prev };
+          delete next[item.path];
+          return next;
+        });
+      }
+    });
   };
 
   const requestSort = (key: 'name' | 'mtime' | 'size' | 'type') => {
@@ -998,7 +1014,7 @@ const LocalFileManager = () => {
       const isRename = dialog.type === 'rename';
       const defaultValue = isRename ? dialog.path?.split(/[\\/]/).pop() : '';
       return (
-        <Dialog open onOpenChange={() => setDialog(null)}>
+        <Dialog open onOpenChange={(open) => { if (!open && !dialogSubmitting) setDialog(null); }}>
           <DialogContent className="bg-background text-foreground">
             <DialogHeader>
               <DialogTitle>{isRename ? 'Rename Item' : 'Create New Folder'}</DialogTitle>

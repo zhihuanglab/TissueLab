@@ -10,7 +10,7 @@ import asyncio
 import traceback
 import socket
 import requests
-from typing import List, Tuple, Dict, Any, Optional
+from typing import List, Set, Tuple, Dict, Any, Optional
 from urllib.parse import urlparse
 from app.core.settings import settings
 
@@ -24,57 +24,69 @@ class PortReservation:
     Manages port reservations by holding sockets bound until release.
     Prevents race conditions by ensuring ports cannot be claimed by external
     processes between reservation and subprocess binding.
+
+    Each port is also recorded as a hand-off claim in the TaskNode port table
+    (register._PORT_CLAIMS): after ``release_port`` closes the socket, other
+    starts still skip the port, and only the node that asks for it by number
+    (create_custom_node_env's ``preferred``) takes it over. Ports already
+    claimed by a starting node, and ``skip`` ports (fixed ports other nodes in
+    the batch are configured to use), are never handed out.
     """
-    
+
     def __init__(self):
-        self.reservations: List[Tuple[int, socket.socket]] = []
-    
-    def reserve(self, count: int, start_port: int = 8001) -> List[int]:
+        # port -> its holding socket, or None once released to its node
+        self.reservations: Dict[int, Optional[socket.socket]] = {}
+
+    def reserve(self, count: int, start_port: int = 8001,
+                skip: Optional[Set[int]] = None) -> List[int]:
         """Reserve N ports by binding sockets (held until explicit release)."""
+        from app.utils.workflow.register import _reserve_port
+
         current_port = start_port
         max_port = start_port + 1000
-        
+
         while len(self.reservations) < count and current_port < max_port:
-            try:
-                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                s.bind(("0.0.0.0", current_port))
-                self.reservations.append((current_port, s))
-            except OSError:
-                pass
-            current_port += 1
-        
+            port, s = _reserve_port(start_port=current_port, max_tries=max_port - current_port,
+                                    owner=self, handoff=True, skip=skip)
+            if port is None:
+                break
+            self.reservations[port] = s
+            current_port = port + 1
+
         if len(self.reservations) < count:
             self.release_all()
             raise RuntimeError(
                 f"Could not reserve {count} ports (scanned {start_port}-{current_port})"
             )
-        
-        return [port for port, _ in self.reservations]
-    
+
+        return list(self.reservations)
+
     def release_port(self, port: int) -> None:
-        """Release a specific port for subprocess binding."""
-        for i, (p, s) in enumerate(self.reservations):
-            if p == port:
-                try:
-                    s.close()
-                except Exception:
-                    pass
-                self.reservations.pop(i)
-                return
-    
-    def release_all(self) -> None:
-        """Release all held ports."""
-        for _, s in self.reservations:
+        """Release a specific port for subprocess binding (its claim stays)."""
+        s = self.reservations.get(port)
+        if s is not None:
             try:
                 s.close()
             except Exception:
                 pass
+            self.reservations[port] = None
+
+    def release_all(self) -> None:
+        """Release all held ports, and the hand-off claims no node took over."""
+        from app.utils.workflow.register import _release_port_claim
+
+        for port, s in self.reservations.items():
+            if s is not None:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+            _release_port_claim(port, self)
         self.reservations.clear()
-    
+
     def get_ports(self) -> List[int]:
         """Get list of currently reserved ports."""
-        return [port for port, _ in self.reservations]
+        return [port for port, s in self.reservations.items() if s is not None]
 
 
 def _has_complete_runtime_config(runtime: Dict) -> bool:
@@ -158,7 +170,14 @@ async def _activate_nodes(activatable_nodes: List[Tuple[str, Dict, Dict]]) -> in
     
     if nodes_needing_ports:
         try:
-            reserved_ports = port_reservation.reserve(len(nodes_needing_ports))
+            # Fixed ports of the other nodes in this batch are not free to hand out,
+            # even if nothing listens on them yet.
+            fixed_ports = {
+                int(runtime["port"])
+                for _, _, runtime in activatable_nodes
+                if runtime.get("port")
+            }
+            reserved_ports = port_reservation.reserve(len(nodes_needing_ports), skip=fixed_ports)
             for (name, _, _), port in zip(nodes_needing_ports, reserved_ports):
                 port_assignments[name] = port
         except RuntimeError as e:

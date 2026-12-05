@@ -76,47 +76,11 @@ const MainSidebar: React.FC = () => {
     }
   }, [totalChannels, dispatch, channels.length, currentPath, slideInfo.imageType]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Update viewport info when viewer instance changes
-  useEffect(() => {
-    if (viewerInstance) {
-      const updateViewportInfo = () => {
-        try {
-          const viewport = viewerInstance.viewport;
-          if (viewport) {
-            const zoom = viewport.getZoom();
-            const center = viewport.getCenter();
-            setViewportInfo({ zoom, center });
-          }
-        } catch (error) {
-          console.warn('Could not get viewport info:', error);
-        }
-      };
-
-      updateViewportInfo();
-      
-      // Listen for viewport changes
-      const handleUpdate = () => updateViewportInfo();
-      viewerInstance.addHandler('update-viewport', handleUpdate);
-      viewerInstance.addHandler('zoom', handleUpdate);
-      viewerInstance.addHandler('pan', handleUpdate);
-
-      return () => {
-        viewerInstance.removeHandler('update-viewport', handleUpdate);
-        viewerInstance.removeHandler('zoom', handleUpdate);
-        viewerInstance.removeHandler('pan', handleUpdate);
-      };
-    }
-  }, [viewerInstance]);
-
   const [imageType] = useState(slideInfo.imageType || 'Brightfield H&E');
 
   // Use Redux state instead of local state
   const imageSettings = useSelector((state: RootState) => state.imageSettings);
   const [isSnapshotLoading, setIsSnapshotLoading] = useState(false);
-  const [viewportInfo, setViewportInfo] = useState<{
-    zoom: number;
-    center: { x: number; y: number };
-  } | null>(null);
 
   const handleResetDefaults = () => {
     dispatch(resetImageSettings());
@@ -440,15 +404,7 @@ const MainSidebar: React.FC = () => {
               </>
             )}
           </Button>
-          {viewerInstance && viewportInfo && (
-            <div className="text-xs text-gray-500 px-2 text-center space-y-1">
-              <p>Captures current zoom level and viewport position</p>
-              <p className="text-gray-400">
-                Zoom: {viewportInfo.zoom.toFixed(2)}x | 
-                Center: ({viewportInfo.center.x.toFixed(0)}, {viewportInfo.center.y.toFixed(0)})
-              </p>
-            </div>
-          )}
+          {viewerInstance && <SnapshotViewportReadout viewer={viewerInstance} />}
         </CardContent>
       </Card>
         <Separator />
@@ -457,3 +413,41 @@ const MainSidebar: React.FC = () => {
 };
 
 export default MainSidebar;
+
+/**
+ * The "Zoom | Center" line under the snapshot button. It follows the viewport on
+ * every frame, so it owns its state: as part of SidebarMain it re-rendered the
+ * whole panel per frame (three times — update-viewport, zoom and pan all fired
+ * it). The formatted string is the state, so frames that do not change the
+ * shown digits do not re-render at all.
+ */
+function SnapshotViewportReadout({ viewer }: { viewer: any }) {
+  const [text, setText] = useState<string | null>(null);
+
+  useEffect(() => {
+    const update = () => {
+      try {
+        const viewport = viewer.viewport;
+        if (!viewport) return;
+        const center = viewport.getCenter();
+        setText(`Zoom: ${viewport.getZoom().toFixed(2)}x | Center: (${center.x.toFixed(0)}, ${center.y.toFixed(0)})`);
+      } catch (error) {
+        console.warn('Could not get viewport info:', error);
+      }
+    };
+    update();
+    // The same events as before; frames that leave the shown digits unchanged
+    // set the same string and do not re-render.
+    const events = ['update-viewport', 'zoom', 'pan'] as const;
+    events.forEach((name) => viewer.addHandler(name, update));
+    return () => events.forEach((name) => viewer.removeHandler(name, update));
+  }, [viewer]);
+
+  if (text === null) return null;
+  return (
+    <div className="text-xs text-gray-500 px-2 text-center space-y-1">
+      <p>Captures current zoom level and viewport position</p>
+      <p className="text-gray-400">{text}</p>
+    </div>
+  );
+}

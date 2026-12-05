@@ -30,6 +30,30 @@ def map_classifier_paths(value, convert):
     return json.dumps(converted) if encoded else converted
 
 
+def classifier_save_paths(obj):
+    """Every classifier file a start payload names to save into, once each."""
+    found = {}
+
+    def walk(value):
+        if isinstance(value, list):
+            for item in value:
+                walk(item)
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                if key == "save_classifier_path" and isinstance(item, str):
+                    if item.strip():
+                        found[item.strip()] = None
+                elif key == "save_classifier_paths":
+                    for path in (parse_classifier_paths(item) or {}).values():
+                        if isinstance(path, str) and path.strip():
+                            found[path.strip()] = None
+                else:
+                    walk(item)
+
+    walk(obj)
+    return list(found)
+
+
 def convert_paths_recursive(obj, convert):
     """Patch workflow paths in place without interpreting class names as keys."""
     if isinstance(obj, dict):

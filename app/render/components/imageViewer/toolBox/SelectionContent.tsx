@@ -5,8 +5,8 @@ import { Label } from "@/components/ui/label"
 import { Button } from "@/components/ui/button"
 import { ImageAnnotation } from "@annotorious/react"
 import { useDispatch, useSelector } from "react-redux"
-import { useActiveSlidePath, useInstanceSlidePath } from "@/utils/viewer/slidePath";
-import { AppDispatch, RootState } from "@/store"
+import { selectActiveSlidePath, useActiveSlidePath, useInstanceSlidePath } from "@/utils/viewer/slidePath";
+import { AppDispatch, RootState, store } from "@/store"
 import { isSegmentationHandlerNotReadyError, segFetch } from '@/utils/common/segFetch'
 import { patchNegativeCountsFromPayload } from "@/utils/agent/patchClassification.utils";
 import { getErrorMessage } from "@/utils/common/apiResponse"
@@ -29,6 +29,7 @@ import eventBus from "@/utils/common/eventBus"
 import { usePathWriteAccess } from "@/hooks/usePathWriteAccess"
 import {
   getDefaultOutputPath,
+  keepsUnlistedPatchClass,
   scheduleCoalescedClassificationAfterAnnotation,
   scheduleCoalescedPatchClassificationAfterAnnotation,
 } from "@/utils/agent/workflow/workflow.utils"
@@ -293,6 +294,7 @@ export default function SelectionContent({
   }, []);
 
   const refreshPatchCountsFromServer = useCallback(async () => {
+    const requestedFor = selectActiveSlidePath(store.getState());
     try {
       const resp = await segFetch(instanceIdProp, `${AI_SERVICE_API_ENDPOINT}/seg/v1/patch_classification`, {method: 'GET',
         returnAxiosFormat: true});
@@ -318,10 +320,16 @@ export default function SelectionContent({
         class_counts: coerceCounts(payload.class_counts, payload.class_name.length),
       };
 
+      // The local list is another slide's once the slide changed.
+      if (selectActiveSlidePath(store.getState()) !== requestedFor) return;
+      // Same rule as the viewer's load: a type the server leaves out stays only
+      // while it was added in the panel and not yet run, or a "not X" mark uses it.
+      const keepsUnlisted = keepsUnlistedPatchClass(patchNegativeCountsFromPayload(payload));
       if (reduxPatchClassificationData && reduxPatchClassificationData.class_name) {
         reduxPatchClassificationData.class_name.forEach((localName, index) => {
           const existingIndex = mergedData.class_name.findIndex((name) => name === localName);
           if (existingIndex === -1) {
+            if (!keepsUnlisted(localName)) return;
             const numericIds = mergedData.class_id
               .map((val) => (Number.isFinite(Number(val)) ? Number(val) : null))
               .filter((val) => val !== null) as number[];
@@ -861,7 +869,7 @@ export default function SelectionContent({
         
         eventBus.emit('refresh-websocket-path', { path: zarrPath, forceReload: true });
       });
-  }, [assertWritable, toastIfDenied, currentPath, shapeCoords, reduxPatchClassificationData, annotation, formattedPath, currentPatches, isPointInsidePolygon, dispatch, recolorPatchOverlay, annotatorInstance, onCancel, discardRegion, beginMark, settleMark, updatePatchAfterEveryAnnotation, refreshPatchCountsFromServer, refreshGtHighlightIndices]);
+  }, [assertWritable, toastIfDenied, currentPath, shapeCoords, reduxPatchClassificationData, annotation, formattedPath, currentPatches, isPointInsidePolygon, dispatch, recolorPatchOverlay, annotatorInstance, onCancel, discardRegion, beginMark, settleMark, updatePatchAfterEveryAnnotation, refreshPatchCountsFromServer, refreshGtHighlightIndices, instanceIdProp]);
 
   /** Mark region as "NOT this class" (negative selection): tissue_class=null, exclude_classes=[className] */
   const markTissueExclude = useCallback(async (classId: number) => {
@@ -988,7 +996,7 @@ export default function SelectionContent({
         }
         eventBus.emit('refresh-websocket-path', { path: zarrPath, forceReload: true });
       });
-  }, [assertWritable, toastIfDenied, currentPath, shapeCoords, reduxPatchClassificationData, annotation, formattedPath, currentPatches, isPointInsidePolygon, dispatch, recolorPatchOverlay, annotatorInstance, onCancel, discardRegion, beginMark, settleMark, updatePatchAfterEveryAnnotation, refreshPatchCountsFromServer, refreshGtHighlightIndices]);
+  }, [assertWritable, toastIfDenied, currentPath, shapeCoords, reduxPatchClassificationData, annotation, formattedPath, currentPatches, isPointInsidePolygon, dispatch, recolorPatchOverlay, annotatorInstance, onCancel, discardRegion, beginMark, settleMark, updatePatchAfterEveryAnnotation, refreshPatchCountsFromServer, refreshGtHighlightIndices, instanceIdProp]);
 
   const clearNucleiAnnotations = useCallback(async () => {
     // Check if in samples directory

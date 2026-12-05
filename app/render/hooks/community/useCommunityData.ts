@@ -215,41 +215,27 @@ export function useClassifiers(userInfo?: any) {
             } catch {}
           }))
 
-          const detailed = await Promise.all(
-            baseList.map(async (c: any) => {
-              try {
-                const detail = await apiFetch(`${COMMUNITY_API_ENDPOINT}/community/v1/classifiers/${c.id}`, { method: 'GET' })
-                const stars = detail?.star_count ?? c?.stats?.stars ?? 0
-                const downloads = detail?.classifier?.stats?.downloads ?? c?.stats?.downloads ?? 0
-                const isStarred = detail?.is_starred ?? false
-
-                const profile = ownerProfiles[c.ownerId] || {}
-                const preferredName = profile?.preferred_name
-                const avatarUrl = profile?.avatar_url
-
-                return {
-                  ...c,
-                  user_name: preferredName || c.user_name,
-                  author_display: preferredName || undefined,
-                  author_avatar_url: avatarUrl || undefined,
-                  ...(detail.classifier?.model && { model: detail.classifier.model }),
-                  stats: {
-                    ...(c.stats || {}),
-                    stars,
-                    downloads,
-                  },
-                  is_starred: isStarred,
-                }
-              } catch (_) {
-                const profile = ownerProfiles[c.ownerId] || {}
-                return {
-                  ...c,
-                  author_display: profile?.preferred_name || undefined,
-                  author_avatar_url: profile?.avatar_url || undefined,
-                }
-              }
-            })
-          )
+          // The public list already carries what the per-classifier detail
+          // request used to add: stars and `is_starred` (computed from each
+          // doc's `starredBy`), downloads and model (fields of the same doc).
+          // That request was one more call, and two Firestore reads, per card.
+          const detailed = baseList.map((c: any) => {
+            const profile = ownerProfiles[c.ownerId] || {}
+            const preferredName = profile?.preferred_name
+            const avatarUrl = profile?.avatar_url
+            return {
+              ...c,
+              user_name: preferredName || c.user_name,
+              author_display: preferredName || undefined,
+              author_avatar_url: avatarUrl || undefined,
+              stats: {
+                ...(c.stats || {}),
+                stars: c?.stats?.stars ?? 0,
+                downloads: c?.stats?.downloads ?? 0,
+              },
+              is_starred: c?.is_starred ?? false,
+            }
+          })
           setFirebaseClassifiers(detailed)
           console.log(`Loaded ${detailed.length} public classifiers from Firebase`)
         } catch (_) {
@@ -468,7 +454,8 @@ export function useClassifierFilter(
       downloadLink: fc.downloadLink,
       factory: fc.factory,
       model: fc.model || '',
-      node: fc.model || ''
+      node: fc.model || '',
+      is_starred: fc.is_starred
     }))
 
     const uniqueClassifiers = new Map<string, ClassifierData>()

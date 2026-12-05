@@ -1380,6 +1380,7 @@ export default function Community() {
       factory: fc.factory,
       model: fc.model || '',
       node: fc.model || '',
+      is_starred: fc.is_starred,
     }))
 
     const merged = [...fb, ...userUploadedClassifiers, ...realClassifiers]
